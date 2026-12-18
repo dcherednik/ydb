@@ -4,20 +4,6 @@
 
 namespace NActors {
 
-    namespace {
-        static inline IEventHandle* GetNextPtr(IEventHandle* ev) {
-            return reinterpret_cast<IEventHandle*>(ev->NextLinkPtr.load(std::memory_order_relaxed));
-        }
-
-        static inline void SetNextPtr(IEventHandle* ev, IEventHandle* next) {
-            ev->NextLinkPtr.store(reinterpret_cast<uintptr_t>(next), std::memory_order_relaxed);
-        }
-
-        static inline void SetNextPtr(IEventHandle* ev, uintptr_t next) {
-            ev->NextLinkPtr.store(next, std::memory_order_relaxed);
-        }
-    }
-
     IActor* TMailbox::FindActor(ui64 localActorId) noexcept {
         switch (ActorPack) {
             case EActorPack::Empty:
@@ -326,27 +312,31 @@ namespace NActors {
     bool TMailbox::CleanupEvents() noexcept {
         bool hadEvents = false;
 
-        // Note: new events cannot be added after this mailbox is marked free
-        uintptr_t current = NextEventPtr.exchange(MarkerFree, std::memory_order_acquire);
-        if (current && current != MarkerUnlocked && current != MarkerFree) {
-            IEventHandle* top = reinterpret_cast<IEventHandle*>(current);
-            do {
-                IEventHandle* ev = top;
-                top = GetNextPtr(ev);
+        // Drain any events from the Vyukov queue
+        uintptr_t tail = Tail.exchange(reinterpret_cast<uintptr_t>(StubPtr()),
+                                       std::memory_order_acq_rel);
+        if (tail != reinterpret_cast<uintptr_t>(StubPtr()) && tail != 0) {
+            // Walk from Head through linked events
+            IEventHandle* head = Head.load(std::memory_order_relaxed);
+            if (head == StubPtr()) {
+                uintptr_t sn = Stub.load(std::memory_order_acquire);
+                if (sn) {
+                    head = reinterpret_cast<IEventHandle*>(sn);
+                } else {
+                    head = nullptr;
+                }
+            }
+            while (head && head != StubPtr()) {
+                IEventHandle* ev = head;
+                IEventHandle* next = GetNextPtrAcquire(ev);
                 hadEvents = true;
                 delete ev;
-            } while (top);
+                head = next;
+            }
         }
 
-        if (EventHead) {
-            do {
-                IEventHandle* ev = EventHead;
-                EventHead = GetNextPtr(ev);
-                hadEvents = true;
-                delete ev;
-            } while (EventHead);
-            EventTail = nullptr;
-        }
+        Head.store(StubPtr(), std::memory_order_relaxed);
+        Stub.store(0, std::memory_order_relaxed);
 
         return !hadEvents;
     }
@@ -361,219 +351,116 @@ namespace NActors {
         Cleanup();
     }
 
-    void TMailbox::OnPreProcessed(IEventHandle* head, IEventHandle* tail) noexcept {
-        Y_DEBUG_ABORT_UNLESS(head && tail);
-        Y_DEBUG_ABORT_UNLESS(GetNextPtr(tail) == nullptr);
+    // ---- Actor resolution ----
+
+    IActor* TMailbox::ResolveActor(IEventHandle* ev) noexcept {
+        IActor* actor = FindActor(ev->GetRecipientRewrite().LocalId());
+        if (!actor) {
+            actor = FindAlias(ev->GetRecipientRewrite().LocalId());
+            if (actor) {
+                ev->Rewrite(ev->GetTypeRewrite(), actor->SelfId());
+            }
+        }
+        return actor;
     }
 
-    void TMailbox::AppendPreProcessed(IEventHandle* head, IEventHandle* tail) noexcept {
-        OnPreProcessed(head, tail);
-        if (EventTail) {
-            SetNextPtr(EventTail, head);
-            EventTail = tail;
-        } else {
-            EventHead = head;
-            EventTail = tail;
-        }
-    }
-
-    void TMailbox::PrependPreProcessed(IEventHandle* head, IEventHandle* tail) noexcept {
-        OnPreProcessed(head, tail);
-        if (EventHead) {
-            SetNextPtr(tail, EventHead);
-            EventHead = head;
-        } else {
-            EventHead = head;
-            EventTail = tail;
-        }
-    }
+    // ---- Vyukov MPSC queue: Push (wait-free) ----
 
     EMailboxPush TMailbox::Push(std::unique_ptr<IEventHandle>& evPtr) noexcept {
         IEventHandle* ev = evPtr.release();
-        uintptr_t current = NextEventPtr.load(std::memory_order_relaxed);
-        for (;;) {
-            if (current == MarkerFree) {
-                evPtr.reset(ev);
-                return EMailboxPush::Free;
-            }
-            if (current == MarkerUnlocked) {
-                // Note: try to lock an unlocked mailbox
-                // The acquire memory order synchronizes with release in TryUnlock on success
-                if (NextEventPtr.compare_exchange_weak(current, 0, std::memory_order_acquire)) {
-                    // Success: add this event to the preprocessed events tail
-                    SetNextPtr(ev, uintptr_t(0));
-                    AppendPreProcessed(ev, ev);
-                    return EMailboxPush::Locked;
-                }
-            } else {
-                // Note: try to push event on top of the stack
-                // The release memory order synchronizes with acquire in Pop on success
-                SetNextPtr(ev, current);
-                if (NextEventPtr.compare_exchange_weak(current, reinterpret_cast<uintptr_t>(ev), std::memory_order_release)) {
-                    return EMailboxPush::Pushed;
-                }
-            }
+        ev->NextLinkPtr.store(0, std::memory_order_relaxed);
+
+        uintptr_t prev = Tail.exchange(reinterpret_cast<uintptr_t>(ev),
+                                       std::memory_order_acq_rel);
+
+        reinterpret_cast<IEventHandle*>(prev)->NextLinkPtr.store(
+            reinterpret_cast<uintptr_t>(ev), std::memory_order_release);
+
+        if (prev == reinterpret_cast<uintptr_t>(StubPtr())) {
+            return EMailboxPush::Locked;
         }
-    }
-
-    IEventHandle* TMailbox::PreProcessEvents() noexcept {
-        uintptr_t current = NextEventPtr.load(std::memory_order_acquire);
-        while (current && current != MarkerFree) {
-            Y_DEBUG_ABORT_UNLESS(current != MarkerUnlocked);
-            IEventHandle* last = reinterpret_cast<IEventHandle*>(current);
-
-            // Eagerly move events to preprocessed on every iteration
-            // We avoid unnecessary races with the pusher over the top of the stack
-            if (IEventHandle* newTail = GetNextPtr(last)) {
-                SetNextPtr(last, nullptr);
-
-                // This inverts the list, forming the new [head, tail] list
-                IEventHandle* newHead = newTail;
-                IEventHandle* next = nullptr;
-                while (IEventHandle* prev = GetNextPtr(newHead)) {
-                    SetNextPtr(newHead, next);
-                    next = newHead;
-                    newHead = prev;
-                }
-                SetNextPtr(newHead, next);
-
-                // Append the new partial list to preprocessed events
-                AppendPreProcessed(newHead, newTail);
-
-                // Now we have at least one preprocessed event
-                return last;
-            }
-
-            if (EventHead) {
-                // We already have some preprocessed events
-                return last;
-            }
-
-            // We need to take a single item and replace it with nullptr
-            if (NextEventPtr.compare_exchange_strong(current, 0, std::memory_order_acquire)) {
-                AppendPreProcessed(last, last);
-                return nullptr;
-            }
-
-            // We have failed, but the next iteration will have more than one item
-        }
-
-        return nullptr;
-    }
-
-    std::unique_ptr<IEventHandle> TMailbox::Pop() noexcept {
-        if (!EventHead) {
-            PreProcessEvents();
-        }
-
-        IEventHandle* ev = EventHead;
-        if (ev) {
-            EventHead = GetNextPtr(ev);
-            if (!EventHead) {
-                EventTail = nullptr;
-            }
-            SetNextPtr(ev, nullptr);
-        }
-        return std::unique_ptr<IEventHandle>(ev);
+        return EMailboxPush::Pushed;
     }
 
     std::pair<ui32, ui32> TMailbox::CountMailboxEvents(ui64 localActorId, ui32 maxTraverse) noexcept {
-        IEventHandle* last = PreProcessEvents();
-
         ui32 local = 0;
         ui32 total = 0;
-        for (IEventHandle* ev = EventHead; ev; ev = GetNextPtr(ev)) {
+
+        IEventHandle* head = Head.load(std::memory_order_relaxed);
+        if (head == StubPtr()) {
+            uintptr_t sn = Stub.load(std::memory_order_acquire);
+            if (sn) {
+                head = reinterpret_cast<IEventHandle*>(sn);
+            } else {
+                return { 0, 0 };
+            }
+        }
+
+        for (IEventHandle* ev = head; ev; ev = GetNextPtrAcquire(ev)) {
             ++total;
             if (ev->GetRecipientRewrite().LocalId() == localActorId) {
                 ++local;
             }
             if (total >= maxTraverse) {
-                return { local, total };
-            }
-        }
-
-        if (last) {
-            ++total;
-            if (last->GetRecipientRewrite().LocalId() == localActorId) {
-                ++local;
+                break;
             }
         }
 
         return { local, total };
     }
 
-    bool TMailbox::TryLock() noexcept {
-        uintptr_t expected = MarkerUnlocked;
-        return NextEventPtr.compare_exchange_strong(expected, 0, std::memory_order_acquire);
-    }
-
+    // Used only by Unlock()/FinalizeActivation() to check if the queue is idle.
+    // No State CAS needed — Push()'s xchg atomicity guarantees exactly one
+    // Push per idle period gets StubPtr as prev and returns Locked.
     bool TMailbox::TryUnlock() noexcept {
-        if (EventHead) {
+        if (Head.load(std::memory_order_relaxed) != StubPtr()) {
             return false;
         }
-
-        uintptr_t current = NextEventPtr.load(std::memory_order_relaxed);
-        if (current != 0) {
+        if (Stub.load(std::memory_order_acquire)) {
             return false;
         }
-
-        return NextEventPtr.compare_exchange_strong(current, MarkerUnlocked, std::memory_order_release);
+        if (Tail.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(StubPtr())) {
+            return false;
+        }
+        // Double-check for Push race: a producer may have done
+        // Tail.exchange(ev) (getting StubPtr) between our checks above.
+        if (Stub.load(std::memory_order_acquire)
+                || Tail.load(std::memory_order_acquire) != reinterpret_cast<uintptr_t>(StubPtr())) {
+            return false;
+        }
+        return true;
     }
 
     void TMailbox::PushFront(std::unique_ptr<IEventHandle>&& evPtr) noexcept {
-        IEventHandle* ev = evPtr.release();
+        IEventHandle* e = evPtr.release();
 
 #ifdef ACTORSLIB_COLLECT_EXEC_STATS
-        // This is similar to sending the event again
-        ev->SendTime = (::NHPTimer::STime)GetCycleCountFast();
+        e->SendTime = (::NHPTimer::STime)GetCycleCountFast();
 #endif
 
-        SetNextPtr(ev, nullptr);
-        PrependPreProcessed(ev, ev);
-    }
-
-    bool TMailbox::IsFree() const noexcept {
-        return NextEventPtr.load(std::memory_order_relaxed) == MarkerFree;
-    }
-
-    void TMailbox::LockToFree() noexcept {
-        uintptr_t current = NextEventPtr.exchange(MarkerFree, std::memory_order_acquire);
-        if (current) {
-            Y_DEBUG_ABORT_UNLESS(current != MarkerUnlocked, "LockToFree called on an unlocked mailbox");
-            Y_DEBUG_ABORT_UNLESS(current != MarkerFree, "LockToFree called on a mailbox that is already free");
-            IEventHandle* newTail = reinterpret_cast<IEventHandle*>(current);
-            IEventHandle* newHead = newTail;
-            IEventHandle* next = nullptr;
-            while (IEventHandle* prev = GetNextPtr(newHead)) {
-                SetNextPtr(newHead, next);
-                next = newHead;
-                newHead = prev;
-            }
-            SetNextPtr(newHead, next);
-
-            if (EventTail) {
-                SetNextPtr(EventTail, newHead);
-                EventTail = newTail;
-            } else {
-                EventHead = newHead;
-                EventTail = newTail;
-            }
+        IEventHandle* head = Head.load(std::memory_order_relaxed);
+        if (head == StubPtr()) {
+            uintptr_t sn = Stub.load(std::memory_order_relaxed);
+            SetNextPtr(e, sn ? reinterpret_cast<IEventHandle*>(sn) : nullptr);
+            Stub.store(reinterpret_cast<uintptr_t>(e), std::memory_order_relaxed);
+        } else {
+            SetNextPtr(e, head);
+            Head.store(e, std::memory_order_relaxed);
         }
     }
 
-    void TMailbox::LockFromFree() noexcept {
-        uintptr_t current = MarkerFree;
-        if (!NextEventPtr.compare_exchange_strong(current, 0, std::memory_order_relaxed)) {
-            Y_ABORT("LockFromFree called on a mailbox that is not free");
-        }
-    }
-
+    // Really should be called "Schedule"
+    // Called by pool to activate freshly created actor
+    // Called by thread to activate mailbox that still has events
     void TMailbox::Unlock(IExecutorPool* pool, NHPTimer::STime now, ui64& revolvingCounter) {
         if (!TryUnlock()) {
             ScheduleMoment = now;
             pool->ScheduleActivationEx(this, ++revolvingCounter);
         }
     }
+
+    // TMailboxSnapshot is now fully inline (delegates to template Pop).
+    // No out-of-line methods needed.
 
     TMailboxCache::TMailboxCache(TMailboxTable* table)
         : Table(table)
@@ -827,6 +714,10 @@ namespace NActors {
             for (ui32 i = 0; i < MailboxesPerLine; ++i) {
                 TMailbox* mailbox = &line->Mailboxes[i];
                 mailbox->Hint = base + i;
+                // Initialize Vyukov MPSC queue sentinels so every mailbox is always pushable
+                mailbox->Head.store(mailbox->StubPtr(), std::memory_order_relaxed);
+                mailbox->Tail.store(reinterpret_cast<uintptr_t>(mailbox->StubPtr()), std::memory_order_relaxed);
+                mailbox->Stub.store(0, std::memory_order_relaxed);
                 if (i > 0) {
                     if ((i & (BlockSize - 1)) == 0) {
                         // This is the first mailbox is the next block

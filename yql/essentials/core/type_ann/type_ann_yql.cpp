@@ -72,6 +72,11 @@ IGraphTransformer::TStatus YqlAggFactoryWrapper(
         return IGraphTransformer::TStatus::Error;
     }
 
+    if (!ctx.Types.Modules) {
+        input->SetTypeAnn(ctx.Expr.MakeType<TUniversalExprType>());
+        return IGraphTransformer::TStatus::Ok;
+    }
+
     const TExprNode::TPtr* factory = ImportFreezed(
         input->Child(0)->Pos(ctx.Expr),
         "/lib/yql/aggregate.yqls",
@@ -126,6 +131,11 @@ IGraphTransformer::TStatus YqlAggWrapper(
             TStringBuilder() << "Expected YqlAggFactory, "
                              << "but got " << input->Child(0)->Type()));
         return IGraphTransformer::TStatus::Error;
+    }
+
+    if (input->Child(0)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        input->SetTypeAnn(input->Child(0)->GetTypeAnn());
+        return IGraphTransformer::TStatus::Ok;
     }
 
     YQL_ENSURE(input->Child(0)->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Unit);

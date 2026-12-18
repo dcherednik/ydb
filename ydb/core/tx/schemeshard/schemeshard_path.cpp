@@ -966,11 +966,7 @@ const TPath::TChecker& TPath::TChecker::IsSupportedInExports(EStatus status) con
     // when we can be certain that the database will never be downgraded to a version
     // which does not support the YQL export process. Otherwise, they will be considered as tables,
     // and we might cause the process to be aborted.
-    if (Path.Base()->IsTable()
-        || (Path.Base()->IsColumnTable() && AppData()->FeatureFlags.GetEnableColumnTablesBackup())
-        || (Path.Base()->IsView() && AppData()->FeatureFlags.GetEnableViewExport())
-        || Path.Base()->IsPQGroup()
-    )  {
+    if (Path.IsSupportedInExports()) {
         return *this;
     }
 
@@ -1563,7 +1559,8 @@ bool TPath::IsUnderOperation() const {
             + (ui32)IsUnderDeleting()
             + (ui32)IsUnderDomainUpgrade()
             + (ui32)IsUnderMoving()
-            + (ui32)IsUnderOutgoingIncrementalRestore();
+            + (ui32)IsUnderOutgoingIncrementalRestore()
+            + (ui32)IsUnderIncomingIncrementalRestore();
         Y_VERIFY_S(sum == 1,
                    "only one operation at the time"
                        << " pathId: " << Base()->PathId
@@ -1656,6 +1653,12 @@ bool TPath::IsUnderOutgoingIncrementalRestore() const {
 
     return Base()->PathState == NKikimrSchemeOp::EPathState::EPathStateOutgoingIncrementalRestore
         || Base()->PathState == NKikimrSchemeOp::EPathState::EPathStateAwaitingOutgoingIncrementalRestore;
+}
+
+bool TPath::IsUnderIncomingIncrementalRestore() const {
+    Y_ABORT_UNLESS(IsResolved());
+
+    return Base()->PathState == NKikimrSchemeOp::EPathState::EPathStateIncomingIncrementalRestore;
 }
 
 TPath& TPath::RiseUntilOlapStore() {
@@ -1842,6 +1845,32 @@ bool TPath::IsTransfer() const {
     Y_ABORT_UNLESS(IsResolved());
 
     return Base()->IsTransfer();
+}
+
+bool TPath::IsSupportedInExports() const {
+    Y_ABORT_UNLESS(IsResolved());
+
+    switch (Base()->PathType) {
+        case NKikimrSchemeOp::EPathTypeView:
+            return AppData()->FeatureFlags.GetEnableViewExport();
+        case NKikimrSchemeOp::EPathTypeColumnTable:
+            return AppData()->FeatureFlags.GetEnableColumnTablesBackup();
+        case NKikimrSchemeOp::EPathTypeReplication:
+            return SS->BackupSettings.S3Settings.EnableAsyncReplicationExport;
+        case NKikimrSchemeOp::EPathTypeTransfer:
+            return SS->BackupSettings.S3Settings.EnableTransferExport;
+        case NKikimrSchemeOp::EPathTypeExternalDataSource:
+            return SS->BackupSettings.S3Settings.EnableExternalDataSourceExport;
+        case NKikimrSchemeOp::EPathTypeExternalTable:
+            return SS->BackupSettings.S3Settings.EnableExternalTableExport;
+        case NKikimrSchemeOp::EPathTypeSysView:
+            return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+        case NKikimrSchemeOp::EPathTypePersQueueGroup:
+        case NKikimrSchemeOp::EPathTypeTable:
+            return true;
+        default:
+            return false;
+    }
 }
 
 ui32 TPath::Depth() const {

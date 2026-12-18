@@ -82,18 +82,27 @@ TStatus ComputeTypes(std::shared_ptr<TOpEmptySource> emptySource, TRBOContext & 
     return TStatus::Ok;
 }
 
-const TStructExprType* AddScalarTypes(const TStructExprType* itemType, TVector<TInfoUnit> scalarContextIUs, TRBOContext& ctx, TPlanProps& props) {
+const TStructExprType* AddSubplanTypes(const TStructExprType* itemType, TVector<TInfoUnit> subplanContextIUs, TRBOContext& ctx, TPlanProps& props) {
     TVector<const TItemExprType*> structItemTypes;
     for (const auto *item : itemType->GetItems()) {
         structItemTypes.push_back(item);
     }
 
-    for (const auto& iu : scalarContextIUs) {
-        auto subplan = props.ScalarSubplans.PlanMap.at(iu);
-        auto subplanType = subplan->Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
-        auto scalarExprType = subplanType->GetItems()[0];
-
-        auto newType = ctx.ExprCtx.MakeType<TItemExprType>(iu.GetFullName(), scalarExprType->GetItemType());
+    for (const auto& iu : subplanContextIUs) {
+        const TTypeAnnotationNode* subplanType;
+        auto subplanEntry = props.Subplans.PlanMap.at(iu);
+        if (subplanEntry.Type == ESubplanType::EXPR) {
+            auto subplan = subplanEntry.Plan;
+            auto subplanTupleType = subplan->Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+            subplanType = subplanTupleType->GetItems()[0]->GetItemType();
+        } else {
+            if (!props.PgSyntax) {
+                subplanType = ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Bool);
+            } else {
+                subplanType = ctx.ExprCtx.MakeType<TPgExprType>(NYql::NPg::LookupType("bool").TypeId);
+            }
+        }
+        auto newType = ctx.ExprCtx.MakeType<TItemExprType>(iu.GetFullName(), subplanType);
         structItemTypes.push_back(newType);
     }
 
@@ -108,19 +117,19 @@ TStatus ComputeTypes(std::shared_ptr<TOpFilter> filter, TRBOContext& ctx, TPlanP
     YQL_CLOG(TRACE, CoreDq) << "Type annotation for Filter, itemType: " << *(TTypeAnnotationNode*)itemType;
 
     auto filterIUs = filter->GetFilterIUs(props);
-    TVector<TInfoUnit> scalarContextIUs;
+    TVector<TInfoUnit> subplanContextIUs;
     for (const auto& iu : filterIUs) {
-        if (iu.IsScalarContext()) {
-            scalarContextIUs.push_back(iu);
+        if (iu.IsSubplanContext()) {
+            subplanContextIUs.push_back(iu);
         }
     }
-    if (!scalarContextIUs.empty()) {
-        itemType = AddScalarTypes(itemType, scalarContextIUs, ctx, props);
+    if (!subplanContextIUs.empty()) {
+        itemType = AddSubplanTypes(itemType, subplanContextIUs, ctx, props);
     }
     YQL_CLOG(TRACE, CoreDq) << "Type annotation for Filter, itemType after scalars: " << *(TTypeAnnotationNode*)itemType;
 
 
-    auto& lambda = filter->FilterLambda;
+    auto& lambda = filter->FilterExpr.Node;
 
     if (!UpdateLambdaAllArgumentsTypes(lambda, {itemType}, ctx.ExprCtx)) {
         YQL_CLOG(TRACE, CoreDq) << "Could not update lambda arg types";
@@ -164,9 +173,8 @@ TStatus ComputeTypes(std::shared_ptr<TOpFilter> filter, TRBOContext& ctx, TPlanP
     return TStatus::Ok;
 }
 
-TStatus ComputeTypes(std::shared_ptr<TOpMap> map, TRBOContext & ctx) {
+TStatus ComputeTypes(std::shared_ptr<TOpMap> map, TRBOContext& ctx) {
     TVector<const TItemExprType*> resStructItemTypes;
-
     const TTypeAnnotationNode* inputType = map->GetInput()->Type;
     auto structType = inputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
     auto typeItems = structType->GetItems();
@@ -180,49 +188,50 @@ TStatus ComputeTypes(std::shared_ptr<TOpMap> map, TRBOContext & ctx) {
         }
     }
 
-    for (auto & mapEl : map->MapElements) {
-        if (std::holds_alternative<TInfoUnit>(mapEl.second)) {
-            TInfoUnit from = std::get<TInfoUnit>(mapEl.second);
-            auto typeIt = std::find_if(typeItems.begin(), typeItems.end(), [&from](const TItemExprType* t){
-                return from.GetFullName() == t->GetName();
-            });
-            if (typeIt==typeItems.end()) {
-                YQL_CLOG(TRACE, CoreDq) << "Did not find column: " 
-                << from.GetFullName() << " in " << *inputType << " while processing map " << map->ToString(ctx.ExprCtx);
-            }
-            Y_ENSURE(typeIt!=typeItems.end());
-
-            auto renameType = ctx.ExprCtx.MakeType<TItemExprType>(mapEl.first.GetFullName(), (*typeIt)->GetItemType());
-            resStructItemTypes.push_back(renameType);
+    for (auto& mapElement : map->MapElements) {
+        // This is type annotation update inplace, which is different comparing to yql type annotation.
+        auto& lambda = mapElement.GetExpressionRef().Node;
+        if (!UpdateLambdaAllArgumentsTypes(lambda, {structType}, ctx.ExprCtx)) {
+            return IGraphTransformer::TStatus::Error;
         }
-        else {
-            auto& lambda = std::get<TExprNode::TPtr>(mapEl.second);
-            if (!UpdateLambdaAllArgumentsTypes(lambda, {structType}, ctx.ExprCtx)) {
-                return IGraphTransformer::TStatus::Error;
-            }
 
-            ctx.TypeAnnTransformer->Rewind();
-            IGraphTransformer::TStatus status(IGraphTransformer::TStatus::Ok);
-            do {
-                status = ctx.TypeAnnTransformer->Transform(lambda, lambda, ctx.ExprCtx);
+        ctx.TypeAnnTransformer->Rewind();
+        IGraphTransformer::TStatus status(IGraphTransformer::TStatus::Ok);
+        do {
+            status = ctx.TypeAnnTransformer->Transform(lambda, lambda, ctx.ExprCtx);
+        // Could we have an infinity loop?
+        } while (status == IGraphTransformer::TStatus::Repeat);
 
-            } while (status == IGraphTransformer::TStatus::Repeat);
-
-            auto lambdaType = lambda->GetTypeAnn();
-            Y_ENSURE(lambdaType);
-
-            auto mapLambdaType = ctx.ExprCtx.MakeType<TItemExprType>(mapEl.first.GetFullName(), lambdaType);
-            resStructItemTypes.push_back(mapLambdaType);
+        if (status == IGraphTransformer::TStatus::Error) {
+            return status;
         }
+
+        auto lambdaType = lambda->GetTypeAnn();
+        Y_ENSURE(lambdaType);
+        auto mapLambdaType = ctx.ExprCtx.MakeType<TItemExprType>(mapElement.GetElementName().GetFullName(), lambdaType);
+        resStructItemTypes.push_back(mapLambdaType);
     }
 
     auto resultItemType = ctx.ExprCtx.MakeType<TStructExprType>(resStructItemTypes);
     const TTypeAnnotationNode* resultAnn = ctx.ExprCtx.MakeType<TListExprType>(resultItemType);
-
     map->Type = resultAnn;
-
     YQL_CLOG(TRACE, CoreDq) << "Type annotation for Map done: " << *resultAnn;
 
+    return TStatus::Ok;
+}
+
+TStatus ComputeTypes(std::shared_ptr<TOpAddDependencies> addDeps, TRBOContext& ctx) {
+    const TTypeAnnotationNode* inputType = addDeps->GetInput()->Type;
+    auto structType = inputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+    auto resStructItemTypes = structType->GetItems();
+
+    for (size_t i=0; i<addDeps->Dependencies.size(); i++) {
+        resStructItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(addDeps->Dependencies[i].GetFullName(), addDeps->Types[i]));
+    }
+
+    auto resultItemType = ctx.ExprCtx.MakeType<TStructExprType>(resStructItemTypes);
+    const TTypeAnnotationNode* resultAnn = ctx.ExprCtx.MakeType<TListExprType>(resultItemType);
+    addDeps->Type = resultAnn;
     return TStatus::Ok;
 }
 
@@ -237,41 +246,40 @@ TStatus ComputeTypes(std::shared_ptr<TOpUnionAll> unionAll, TRBOContext & ctx) {
 TStatus ComputeTypes(std::shared_ptr<TOpAggregate> aggregate, TRBOContext& ctx) {
     auto inputType = aggregate->GetInput()->Type;
     const auto* structType = inputType->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
-    THashMap<TString, TString> aggTraitsMap;
-    for (const auto& aggTraits : aggregate->AggregationTraitsList) {
-        const auto originalColName = aggTraits.OriginalColName.GetFullName();
-        aggTraitsMap[originalColName] = aggTraits.AggFunction;
-    }
-
-    THashSet<TString> keyColumns;
-    for (const auto& key : aggregate->KeyColumns) {
-        keyColumns.insert(key.GetFullName());
-    }
 
     TVector<const TItemExprType*> newItemTypes;
+    THashMap<TString, const TTypeAnnotationNode*> aggTraitsMap;
     for (const auto* itemType : structType->GetItems()) {
-        // The type of the column could be changed after aggregation.
         const auto itemName = itemType->GetName();
-        if (auto it = aggTraitsMap.find(itemName); it != aggTraitsMap.end()) {
-            const auto& colName = it->first;
-            const auto& aggFunction = it->second;
-            Y_ENSURE(SupportedAggregationFunctions.count(aggFunction), "Unsupported aggregation function " + aggFunction);
-            TPositionHandle dummyPos;
+        aggTraitsMap.emplace(itemName, itemType->GetItemType());
+    }
 
-            const TTypeAnnotationNode* aggFieldType = itemType->GetItemType();
-            if (aggFunction == "count") {
-                aggFieldType = ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Uint64);
-            } else if (aggFunction == "sum") {
-                Y_ENSURE(GetSumResultType(dummyPos, *itemType->GetItemType(), aggFieldType, ctx.ExprCtx),
-                         "Unsupported type for sum aggregation function");
-            } else if (aggFunction == "avg") {
-                Y_ENSURE(GetAvgResultType(dummyPos, *itemType->GetItemType(), aggFieldType, ctx.ExprCtx),
-                         "Unsupported type for avg aggregation function");
-            }
-            newItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(colName, aggFieldType));
-        } else if (keyColumns.contains(itemName)) {
-            newItemTypes.push_back(itemType);
+    for (const auto& keyColumn : aggregate->KeyColumns) {
+        auto it = aggTraitsMap.find(keyColumn.GetFullName());
+        Y_ENSURE(it != aggTraitsMap.end());
+        newItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(it->first, it->second));
+    }
+
+    for (const auto& traits : aggregate->AggregationTraitsList) {
+        const auto originalColName = traits.OriginalColName.GetFullName();
+        const auto& aggFunction = traits.AggFunction;
+        const auto resultColName = traits.ResultColName.GetFullName();
+        auto it = aggTraitsMap.find(originalColName);
+        Y_ENSURE(it != aggTraitsMap.end());
+        const auto* aggFieldType = it->second;
+        TPositionHandle dummyPos;
+
+        if (aggFunction == "count") {
+            aggFieldType = ctx.ExprCtx.MakeType<TDataExprType>(EDataSlot::Uint64);
+        } else if (aggFunction == "sum") {
+            Y_ENSURE(GetSumResultType(dummyPos, *it->second, aggFieldType, ctx.ExprCtx),
+                        "Unsupported type for sum aggregation function");
+        } else if (aggFunction == "avg") {
+            Y_ENSURE(GetAvgResultType(dummyPos, *it->second, aggFieldType, ctx.ExprCtx),
+                        "Unsupported type for avg aggregation function");
         }
+
+        newItemTypes.push_back(ctx.ExprCtx.MakeType<TItemExprType>(resultColName, aggFieldType));
     }
 
     aggregate->Type = ctx.ExprCtx.MakeType<TListExprType>(ctx.ExprCtx.MakeType<TStructExprType>(newItemTypes));
@@ -279,18 +287,25 @@ TStatus ComputeTypes(std::shared_ptr<TOpAggregate> aggregate, TRBOContext& ctx) 
 }
 
 TStatus ComputeTypes(std::shared_ptr<TOpJoin> join, TRBOContext& ctx) {
-    // FIXME: This works correctly only for inner joins, other join types 
     auto leftInputType = join->GetLeftInput()->Type;
     auto rightInputType = join->GetRightInput()->Type;
 
     auto leftItemType = leftInputType->Cast<TListExprType>()->GetItemType();
     auto rightItemType = rightInputType->Cast<TListExprType>()->GetItemType();
 
-    TVector<const TItemExprType*> structItemTypes = leftItemType->Cast<TStructExprType>()->GetItems();
+    TVector<const TItemExprType*> structItemTypes;
+    TVector<const TItemExprType*> leftItemTypes = leftItemType->Cast<TStructExprType>()->GetItems();
+    TVector<const TItemExprType*> rightItemTypes = rightItemType->Cast<TStructExprType>()->GetItems();
 
-    for (const auto* item : rightItemType->Cast<TStructExprType>()->GetItems()){
-        structItemTypes.push_back(item);
+    if (join->JoinKind == "LeftOnly" || join->JoinKind == "LeftSemi") {
+        rightItemTypes = {};
     }
+    if (join->JoinKind == "RightOnly" || join->JoinKind == "RightSemi") {
+        leftItemTypes = {};
+    }
+
+    structItemTypes.insert(structItemTypes.end(), leftItemTypes.begin(), leftItemTypes.end());
+    structItemTypes.insert(structItemTypes.end(), rightItemTypes.begin(), rightItemTypes.end());
 
     auto resultStructType = ctx.ExprCtx.MakeType<TStructExprType>(structItemTypes);
     const TTypeAnnotationNode* resultAnn = ctx.ExprCtx.MakeType<TListExprType>(resultStructType);
@@ -339,6 +354,9 @@ TStatus ComputeTypes(std::shared_ptr<IOperator> op, TRBOContext & ctx, TPlanProp
     }
     else if(MatchOperator<TOpMap>(op)) {
         return ComputeTypes(CastOperator<TOpMap>(op), ctx);
+    }
+    else if(MatchOperator<TOpAddDependencies>(op)) {
+        return ComputeTypes(CastOperator<TOpAddDependencies>(op), ctx);
     }
     else if(MatchOperator<TOpJoin>(op)) {
         return ComputeTypes(CastOperator<TOpJoin>(op), ctx);

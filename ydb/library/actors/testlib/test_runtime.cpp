@@ -908,6 +908,10 @@ namespace NActors {
         return NodeCount;
     }
 
+    void TTestActorRuntimeBase::ResetFirstNodeId() {
+        NextNodeId = 1;
+    }
+
     ui64 TTestActorRuntimeBase::AllocateLocalId() {
         TGuard<TMutex> guard(Mutex);
         ui64 nextId = ++LocalId;
@@ -946,8 +950,6 @@ namespace NActors {
         // first step - find good enough mailbox
         TMailbox *mailbox = node->MailboxTable->Allocate();
 
-        mailbox->LockFromFree();
-
         const ui64 localActorId = AllocateLocalId();
         if (VERBOSE) {
             Cerr << "Register actor " << TypeName(*actor) << " as " << localActorId << ", mailbox: " << mailbox->Hint << "\n";
@@ -962,7 +964,7 @@ namespace NActors {
         RegistrationObserver(*this, parentId ? parentId : CurrentRecipient, actorId);
         DoActorInit(node->ActorSystem.Get(), actor, actorId, parentId ? parentId : CurrentRecipient);
 
-        // Note: test actorsystem mailboxes stay permanently locked
+        // Note: test actorsystem mailboxes are used only for actor lookup
 
         return actorId;
     }
@@ -1895,8 +1897,8 @@ namespace NActors {
         Y_ABORT("Don't use this method.");
     }
 
-    TActorSystem* TTestActorRuntimeBase::GetActorSystem(ui32 nodeId) {
-        auto it = Nodes.find(GetNodeId(nodeId));
+    TActorSystem* TTestActorRuntimeBase::GetActorSystem(ui32 nodeIdx) {
+        auto it = Nodes.find(GetNodeId(nodeIdx));
         Y_ABORT_UNLESS(it != Nodes.end());
         return it->second->ActorSystem.Get();
     }

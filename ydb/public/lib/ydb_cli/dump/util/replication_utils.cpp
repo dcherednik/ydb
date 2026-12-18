@@ -133,9 +133,9 @@ TString BuildCreateReplicationQuery(
         "-- backup root: \"{}\"\n"
         "CREATE ASYNC REPLICATION `{}`\n"
         "FOR\n"
-        "  {}\n"
+        "{}\n"
         "WITH (\n"
-        "  {}\n"
+        "{}\n"
         ");",
         db.c_str(),
         backupRoot.c_str(),
@@ -155,8 +155,9 @@ TString BuildCreateTransferQuery(
 
     const auto& connectionParams = desc.GetConnectionParams();
     AddConnectionOptions(connectionParams, options);
-
-    options.push_back(BuildOption("CONSUMER", Quote(desc.GetConsumerName())));
+    if (!desc.GetConsumerName().empty()) {
+        options.push_back(BuildOption("CONSUMER", Quote(desc.GetConsumerName())));
+    }
 
     const auto& batchingSettings = desc.GetBatchingSettings();
     options.push_back(BuildOption("BATCH_SIZE_BYTES", ToString(batchingSettings.SizeBytes)));
@@ -176,7 +177,7 @@ TString BuildCreateTransferQuery(
         "CREATE TRANSFER `{}`\n"
         "FROM `{}` TO `{}` USING {}\n"
         "WITH (\n"
-        "  {}\n"
+        "{}\n"
         ");",
         db.c_str(),
         backupRoot.c_str(),
@@ -209,6 +210,30 @@ bool RewriteCreateTransferQueryNoSecrets(
         return false;
     }
     return RewriteCreateQuery(query, "CREATE TRANSFER `{}`", dbPath, issues);
+}
+
+bool RewriteCreateAsyncReplicationQuery(
+    TString& query,
+    const TString& dbRestoreRoot,
+    const TString& dbPath,
+    NYql::TIssues& issues)
+{
+    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+        return false;
+    }
+    return RewriteCreateAsyncReplicationQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
+}
+
+bool RewriteCreateTransferQuery(
+    TString& query,
+    const TString& dbRestoreRoot,
+    const TString& dbPath,
+    NYql::TIssues& issues)
+{
+    if (!RewriteQuerySecretsNoCheck(query, dbRestoreRoot, issues)) {
+        return false;
+    }
+    return RewriteCreateTransferQueryNoSecrets(query, dbRestoreRoot, dbPath, issues);
 }
 
 } // namespace NYdb::NDump

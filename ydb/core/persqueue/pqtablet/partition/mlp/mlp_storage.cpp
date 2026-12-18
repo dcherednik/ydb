@@ -22,11 +22,13 @@ TStorage::TStorage(TIntrusivePtr<ITimeProvider> timeProvider, size_t minMessages
     , MaxFastMessages(maxMessages - maxMessages / 4)
     , MaxSlowMessages(maxMessages / 4)
     , TimeProvider(timeProvider)
+    , NextVacuumRun(TInstant::Zero())
     , Batch(this)
 {
     BaseDeadline = TrimToSeconds(timeProvider->Now(), false);
     Metrics.MessageLocks.Initialize(MLP_LOCKS_RANGES, std::size(MLP_LOCKS_RANGES), true);
     Metrics.MessageLockingDuration.Initialize(SLOW_LATENCY_RANGES, std::size(SLOW_LATENCY_RANGES), true);
+    Metrics.WaitingLockingDuration.Initialize(SLOW_LATENCY_RANGES, std::size(SLOW_LATENCY_RANGES), true);
 }
 
 void TStorage::SetKeepMessageOrder(bool keepMessageOrder) {
@@ -60,6 +62,10 @@ void TStorage::SetDeadLetterPolicy(std::optional<NKikimrPQ::TPQTabletConfig::EDe
             break;
     }
 
+}
+
+bool TStorage::GetKeepMessageOrder() const {
+    return KeepMessageOrder;
 }
 
 std::optional<ui32> TStorage::GetRetentionDeadlineDelta() const {
@@ -178,7 +184,14 @@ TInstant TStorage::GetMessageDeadline(ui64 messageId) {
 }
 
 size_t TStorage::ProccessDeadlines() {
-    auto deadlineDelta = (TimeProvider->Now() - BaseDeadline).Seconds();
+    auto now = TimeProvider->Now();
+
+    if (now < NextVacuumRun) {
+        return 0;
+    }
+    NextVacuumRun = TrimToSeconds(now, false) + VACUUM_INTERVAL;
+
+    auto deadlineDelta = (now - BaseDeadline).Seconds();
     size_t count = 0;
 
     auto unlockIfNeed = [&](auto offset, auto& message) {
@@ -218,7 +231,7 @@ size_t TStorage::Compact() {
 
     // Remove messages by retention
     if (auto retentionDeadlineDelta = GetRetentionDeadlineDelta(); retentionDeadlineDelta.has_value()) {
-        auto dieProcessingDelta = retentionDeadlineDelta.value() + 60;
+        auto dieProcessingDelta = retentionDeadlineDelta.value() + 1;
 
         auto canRemove = [&](auto& message) {
             switch (message.GetStatus()) {
@@ -375,6 +388,17 @@ bool TStorage::AddMessage(ui64 offset, bool hasMessagegroup, ui32 messageGroupId
         Batch.MoveBaseTime(BaseDeadline, BaseWriteTimestamp);
     }
 
+    auto writeTimestampDelta = (writeTimestamp - BaseWriteTimestamp).Seconds();
+    if (auto retentionDeadlineDelta = GetRetentionDeadlineDelta(); retentionDeadlineDelta.has_value()) {
+        auto removedByRetention = writeTimestampDelta <= retentionDeadlineDelta.value();
+        // The message will be deleted by retention policy. Skip it.
+        if (removedByRetention && Messages.empty()) {
+            ++Metrics.TotalDeletedByRetentionMessageCount;
+            Batch.AddNewMessage(offset);
+            return true;
+        }
+    }
+
     ui32 deadlineDelta = delay == TDuration::Zero() ? 0 : NormalizeDeadline(writeTimestamp + delay);
 
     Messages.push_back({
@@ -383,7 +407,7 @@ bool TStorage::AddMessage(ui64 offset, bool hasMessagegroup, ui32 messageGroupId
         .DeadlineDelta = deadlineDelta,
         .HasMessageGroupId = hasMessagegroup,
         .MessageGroupIdHash = messageGroupIdHash,
-        .WriteTimestampDelta = static_cast<ui32>((writeTimestamp - BaseWriteTimestamp).Seconds())
+        .WriteTimestampDelta = ui32(writeTimestampDelta)
     });
 
     Batch.AddNewMessage(offset);
@@ -494,7 +518,7 @@ std::pair<const TStorage::TMessage*, bool> TStorage::GetMessage(ui64 message) {
 }
 
 std::deque<TDLQMessage> TStorage::GetDLQMessages() {
-    static constexpr size_t MaxBatchSize = 100;
+    static constexpr size_t MaxBatchSize = 1000;
 
     auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
 
@@ -528,6 +552,20 @@ std::deque<TDLQMessage> TStorage::GetDLQMessages() {
 
 const std::unordered_set<ui32>& TStorage::GetLockedMessageGroupsId() const {
     return LockedMessageGroupsId;
+}
+
+bool TStorage::HasRetentionExpiredMessages() const {
+    if (Messages.empty()) {
+        return false;
+    }
+
+    auto retentionDeadlineDelta = GetRetentionDeadlineDelta();
+    if (!retentionDeadlineDelta.has_value()) {
+        return false;
+    }
+
+    auto& message = Messages.front();
+    return message.WriteTimestampDelta <= retentionDeadlineDelta.value();
 }
 
 std::pair<TStorage::TMessage*, bool> TStorage::GetMessageInt(ui64 offset, EMessageStatus expectedStatus) {
@@ -569,6 +607,8 @@ ui64 TStorage::NormalizeDeadline(TInstant deadline) {
 }
 
 ui64 TStorage::DoLock(ui64 offset, TMessage& message, TInstant& deadline) {
+    auto now = TimeProvider->Now();
+    
     AFL_VERIFY(message.GetStatus() == EMessageStatus::Unprocessed)("status", message.GetStatus());
     message.SetStatus(EMessageStatus::Locked);
     message.DeadlineDelta = NormalizeDeadline(deadline);
@@ -577,7 +617,7 @@ ui64 TStorage::DoLock(ui64 offset, TMessage& message, TInstant& deadline) {
         Metrics.MessageLocks.IncrementFor(message.ProcessingCount);
     }
 
-    SetMessageLockingTime(message, TimeProvider->Now(), BaseDeadline);
+    SetMessageLockingTime(message, now, BaseDeadline);
 
     Batch.AddChange(offset);
 
@@ -590,6 +630,10 @@ ui64 TStorage::DoLock(ui64 offset, TMessage& message, TInstant& deadline) {
     ++Metrics.LockedMessageCount;
     AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
     --Metrics.UnprocessedMessageCount;
+
+    auto writeTimestamp = BaseWriteTimestamp + TDuration::Seconds(message.WriteTimestampDelta);
+    auto waitingLockingDuration = now > writeTimestamp ? now - writeTimestamp : TDuration::Zero();
+    Metrics.WaitingLockingDuration.IncrementFor(waitingLockingDuration.MilliSeconds());
 
     return offset;
 }
@@ -645,11 +689,9 @@ bool TStorage::DoCommit(ui64 offset, size_t& totalMetrics) {
 
             AFL_ENSURE(Metrics.LockedMessageCount > 0)("o", offset);
             --Metrics.LockedMessageCount;
-            if (KeepMessageOrder && message->HasMessageGroupId) {
-                if (LockedMessageGroupsId.erase(message->MessageGroupIdHash)) {
-                    AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
-                    --Metrics.LockedMessageGroupCount;
-                }
+            if (KeepMessageOrder && message->HasMessageGroupId && LockedMessageGroupsId.erase(message->MessageGroupIdHash)) {
+                AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
+                --Metrics.LockedMessageGroupCount;
             }
 
             ++totalMetrics;
@@ -721,41 +763,37 @@ void TStorage::DoUnlock(ui64 offset, TMessage& message) {
 
     ++Metrics.UnprocessedMessageCount;
 
-    if (KeepMessageOrder && message.HasMessageGroupId) {
-        if (LockedMessageGroupsId.erase(message.MessageGroupIdHash)) {
-            AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
-            --Metrics.LockedMessageGroupCount;
-        }
+    if (KeepMessageOrder && message.HasMessageGroupId && LockedMessageGroupsId.erase(message.MessageGroupIdHash)) {
+        AFL_ENSURE(Metrics.LockedMessageGroupCount > 0)("o", offset);
+        --Metrics.LockedMessageGroupCount;
     }
 
     AFL_ENSURE(Metrics.LockedMessageCount > 0)("o", offset);
     --Metrics.LockedMessageCount;
 
-    if (message.ProcessingCount >= MaxMessageProcessingCount) {
-        if (DeadLetterPolicy) {
-            switch (DeadLetterPolicy.value()) {
-                case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE: {
-                    message.SetStatus(EMessageStatus::DLQ);
+    if (message.ProcessingCount >= MaxMessageProcessingCount && DeadLetterPolicy) {
+        switch (DeadLetterPolicy.value()) {
+            case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_MOVE: {
+                message.SetStatus(EMessageStatus::DLQ);
 
-                    auto seqNo = ++Metrics.TotalScheduledToDLQMessageCount;
-                    DLQMessages[offset] = seqNo;
-                    DLQQueue.push_back({
-                        .Offset = offset,
-                        .SeqNo = seqNo
-                    });
-                    Batch.AddToDLQ(offset, seqNo);
+                auto seqNo = ++Metrics.TotalScheduledToDLQMessageCount;
+                DLQMessages[offset] = seqNo;
+                DLQQueue.push_back({
+                    .Offset = offset,
+                    .SeqNo = seqNo
+                });
+                Batch.AddToDLQ(offset, seqNo);
 
-                    AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
-                    --Metrics.UnprocessedMessageCount;
-                    ++Metrics.DLQMessageCount;
-                    return;
-                }
-                case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE:
-                    DoCommit(offset, Metrics.TotalDeletedByDeadlinePolicyMessageCount);
-                    return;
-                case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_UNSPECIFIED:
-                    break;
+                AFL_ENSURE(Metrics.UnprocessedMessageCount > 0)("o", offset);
+                --Metrics.UnprocessedMessageCount;
+                ++Metrics.DLQMessageCount;
+                return;
             }
+            case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_DELETE:
+                DoCommit(offset, Metrics.TotalDeletedByDeadlinePolicyMessageCount);
+                return;
+            case NKikimrPQ::TPQTabletConfig::DEAD_LETTER_POLICY_UNSPECIFIED:
+                break;
         }
     }
 
@@ -1013,6 +1051,8 @@ TStorage::TMessageWrapper TStorage::TMessageIterator::operator*() const {
             Storage.BaseDeadline + TDuration::Seconds(message->DeadlineDelta) : TInstant::Zero(),
         .WriteTimestamp = Storage.BaseWriteTimestamp + TDuration::Seconds(message->WriteTimestampDelta),
         .LockingTimestamp = Storage.GetMessageLockingTime(*message),
+        .MessageGroupIdHash = message->HasMessageGroupId ? std::optional<ui32>(message->MessageGroupIdHash) : std::nullopt,
+        .MessageGroupIsLocked = Storage.KeepMessageOrder && message->HasMessageGroupId && Storage.LockedMessageGroupsId.contains(message->MessageGroupIdHash),
     };
 }
 
@@ -1026,6 +1066,41 @@ TStorage::TMessageIterator TStorage::begin() const {
 
 TStorage::TMessageIterator TStorage::end() const {
     return TMessageIterator(*this, SlowMessages.end(), FirstOffset + Messages.size());
+}
+
+void TStorage::UpdateMessageMetrics(const TMessage& message) {
+    switch (message.GetStatus()) {
+        case EMessageStatus::Locked:
+            ++Metrics.LockedMessageCount;
+            if (KeepMessageOrder && message.HasMessageGroupId) {
+                ++Metrics.LockedMessageGroupCount;
+            }
+            break;
+        case EMessageStatus::Unprocessed:
+            ++Metrics.UnprocessedMessageCount;
+            break;
+        case EMessageStatus::Delayed:
+            ++Metrics.DelayedMessageCount;
+            break;
+        case EMessageStatus::Committed:
+            ++Metrics.CommittedMessageCount;
+            break;
+        case EMessageStatus::DLQ:
+            ++Metrics.DLQMessageCount;
+            break;
+    }
+}
+
+void TStorage::InitMetrics() {
+    for (const auto& [_, message] : SlowMessages) {
+        UpdateMessageMetrics(message);
+    }
+
+    for (const auto& message : Messages) {
+        UpdateMessageMetrics(message);
+    }
+
+    Metrics.InflightMessageCount = Messages.size() + SlowMessages.size();
 }
 
 } // namespace NKikimr::NPQ::NMLP

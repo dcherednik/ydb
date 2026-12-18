@@ -7,12 +7,12 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/client/minikql_compile/db_key_resolver.h>
+#include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
 #include <ydb/core/kqp/common/buffer/events.h>
 #include <ydb/core/kqp/common/kqp_data_integrity_trails.h>
 #include <ydb/core/kqp/common/kqp_tx_manager.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/simple/reattach.h>
-#include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_actor.h>
 #include <ydb/core/kqp/common/kqp_tx.h>
 #include <ydb/core/kqp/common/kqp.h>
@@ -25,12 +25,13 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/persqueue/events/global.h>
 
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/dq/runtime/dq_columns_resolve.h>
 #include <ydb/library/yql/dq/tasks/dq_connection_builder.h>
-#include <yql/essentials/public/issue/yql_issue_message.h>
+#include <ydb/library/yql/providers/pq/proto/dq_io.pb.h>
+#include <ydb/library/wilson_ids/wilson.h>
 
-#include <ydb/core/fq/libs/checkpointing/checkpoint_coordinator.h>
-#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
+#include <yql/essentials/public/issue/yql_issue_message.h>
 
 namespace NKikimr {
 namespace NKqp {
@@ -139,8 +140,11 @@ public:
             YQL_ENSURE(!TxManager);
             if (x.second.State != TShardState::EState::Finished) {
                 notFinished++;
-                LOG_D("ActorState: " << CurrentStateFuncName()
-                    << ", datashard " << x.first << " not finished yet: " << ToString(x.second.State));
+                KQP_STLOG_D(KQPDATA, "Datashard not finished yet",
+                    (actor_state, CurrentStateFuncName()),
+                    (shard_id, x.first),
+                    (state, ToString(x.second.State)),
+                    (trace_id, TraceId()));
             }
         }
         if (notFinished == 0 && TBase::CheckExecutionComplete()) {
@@ -161,7 +165,8 @@ public:
                     sb << "DS " << shardId << " (" << ToString(shardState.State) << "), ";
                 }
             }
-            LOG_D(sb);
+            KQP_STLOG_D(KQPDATA, sb,
+                (trace_id, TraceId()));
         }
         return false;
     }
@@ -211,7 +216,9 @@ public:
             return;
         }  else if (Request.LocksOp == ELocksOp::Commit && !ReadOnlyTx) {
             Become(&TKqpDataExecuter::FinalizeState);
-            LOG_D("Send Commit to BufferActor=" << BufferActorId);
+            KQP_STLOG_D(KQPDATA, "Send Commit to BufferActor",
+                (buffer_actor_id, BufferActorId),
+                (trace_id, TraceId()));
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvCommit>();
             event->ExecuterActorId = SelfId();
@@ -225,7 +232,9 @@ public:
             return;
         } else if (Request.LocksOp == ELocksOp::Rollback) {
             Become(&TKqpDataExecuter::FinalizeState);
-            LOG_D("Send Rollback to BufferActor=" << BufferActorId);
+            KQP_STLOG_D(KQPDATA, "Send Rollback to BufferActor",
+                (buffer_actor_id, BufferActorId),
+                (trace_id, TraceId()));
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvRollback>();
             event->ExecuterActorId = SelfId();
@@ -238,7 +247,9 @@ public:
             return;
         } else if (Request.UseImmediateEffects) {
             Become(&TKqpDataExecuter::FinalizeState);
-            LOG_D("Send Flush to BufferActor=" << BufferActorId);
+            KQP_STLOG_D(KQPDATA, "Send Flush to BufferActor",
+                (buffer_actor_id, BufferActorId),
+                (trace_id, TraceId()));
 
             auto event = std::make_unique<NKikimr::NKqp::TEvKqpBuffer::TEvFlush>();
             event->ExecuterActorId = SelfId();
@@ -294,7 +305,9 @@ public:
         if (IsCancelAfterAllowed(ev)) {
             TBase::HandleAbortExecution(ev);
         } else {
-            LOG_D("Got TEvAbortExecution from : " << ev->Sender << " but cancelation is not alowed");
+            KQP_STLOG_D(KQPDATA, "Got TEvAbortExecution, but cancellation is not allowed",
+                (sender, ev->Sender),
+                (trace_id, TraceId()));
         }
     }
 
@@ -307,7 +320,9 @@ public:
 
     void HandleFinalize(TEvents::TEvUndelivered::TPtr& ev) {
         AFL_ENSURE(ev->Sender == BufferActorId);
-        LOG_W("Got Undelivered from BufferActor: " << ev->Sender);
+        KQP_STLOG_W(KQPDATA, "Got Undelivered from BufferActor",
+            (sender, ev->Sender),
+            (trace_id, TraceId()));
     }
 
     void MakeResponseAndPassAway() {
@@ -452,9 +467,10 @@ private:
         auto& event = ev->Get()->Record;
         const ui64 tabletId = event.GetOrigin();
 
-        LOG_D("Got propose result" <<
-              ", PQ tablet: " << tabletId <<
-              ", status: " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event.GetStatus()));
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (pq_tablet_id, tabletId),
+            (status, NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event.GetStatus())),
+            (trace_id, TraceId()));
 
         TShardState* state = ShardStates.FindPtr(tabletId);
         YQL_ENSURE(state, "Unexpected propose result from unknown PQ tablet " << tabletId);
@@ -481,9 +497,11 @@ private:
         YQL_ENSURE(shardState, "Unexpected propose result from unknown tabletId " << shardId);
 
         NDataIntegrity::LogIntegrityTrails("Prepare", Request.UserTraceId, ev, TlsActivationContext->AsActorContext());
-        LOG_D("Got propose result, shard: " << shardId << ", status: "
-            << NKikimrTxDataShard::TEvProposeTransactionResult_EStatus_Name(res->GetStatus())
-            << ", error: " << res->GetError());
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (shard_id, shardId),
+            (status, NKikimrTxDataShard::TEvProposeTransactionResult_EStatus_Name(res->GetStatus())),
+            (error, res->GetError()),
+            (trace_id, TraceId()));
 
         if (Stats) {
             Stats->AddDatashardPrepareStats(std::move(*res->Record.MutableTxStats()));
@@ -512,9 +530,11 @@ private:
         TShardState* shardState = ShardStates.FindPtr(shardId);
         YQL_ENSURE(shardState, "Unexpected propose result from unknown tabletId " << shardId);
 
-        LOG_D("Got propose result, shard: " << shardId << ", status: "
-            << NKikimrTxColumnShard::EResultStatus_Name(res->Record.GetStatus())
-            << ", error: " << res->Record.GetStatusMessage());
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (shard_id, shardId),
+            (status, NKikimrTxColumnShard::EResultStatus_Name(res->Record.GetStatus())),
+            (error, res->Record.GetStatusMessage()),
+            (trace_id, TraceId()));
 
 //        if (Stats) {
 //            Stats->AddDatashardPrepareStats(std::move(*res->Record.MutableTxStats()));
@@ -551,18 +571,20 @@ private:
         NYql::IssuesFromMessage(res->Record.GetIssues(), issues);
 
         NDataIntegrity::LogIntegrityTrails("Prepare", Request.UserTraceId, ev, TlsActivationContext->AsActorContext());
-        LOG_D("Recv EvWriteResult (prepare) from ShardID=" << shardId
-            << ", Status=" << NKikimrDataEvents::TEvWriteResult::EStatus_Name(ev->Get()->GetStatus())
-            << ", TxId=" << ev->Get()->Record.GetTxId()
-            << ", Locks= " << [&]() {
+        KQP_STLOG_D(KQPDATA, "Recv EvWriteResult (prepare)",
+            (shard_id, shardId),
+            (status, NKikimrDataEvents::TEvWriteResult::EStatus_Name(ev->Get()->GetStatus())),
+            (tx_id, ev->Get()->Record.GetTxId()),
+            (trace_id, TraceId()),
+            (locks, [&]() {
                 TStringBuilder builder;
                 for (const auto& lock : ev->Get()->Record.GetTxLocks()) {
                     builder << lock.ShortDebugString();
                 }
-                return builder;
-            }()
-            << ", Cookie=" << ev->Cookie
-            << ", error=" << issues.ToString());
+                return TString(builder);
+            }()),
+            (cookie, ev->Cookie),
+            (error, issues.ToString()));
 
         if (Stats) {
             Stats->AddDatashardPrepareStats(std::move(*res->Record.MutableTxStats()));
@@ -582,7 +604,8 @@ private:
                 YQL_ENSURE(false);
             }
             case NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN: {
-                LOG_D("Broken locks: " << res->Record.DebugString());
+                KQP_STLOG_D(KQPDATA, "Broken locks: " << res->Record.DebugString(),
+                    (trace_id, TraceId()));
                 YQL_ENSURE(shardState->State == TShardState::EState::Preparing);
                 Counters->TxProxyMon->TxResultAborted->Inc();
                 LocksBroken = true;
@@ -599,7 +622,9 @@ private:
             case NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE:
             case NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED: {
                 if (res->Record.HasOverloadSubscribed()) {
-                    LOG_D("Shard " << shardId << " is overloaded. Waiting.");
+                    KQP_STLOG_D(KQPDATA, "Shard is overloaded, waiting",
+                        (shard_id, shardId),
+                        (trace_id, TraceId()));
                     return;
                 }
             }
@@ -659,13 +684,19 @@ private:
 
         if (record.GetStatus() == NKikimrProto::OK) {
             // Transaction still exists at this shard
-            LOG_D("Reattached to shard " << tabletId << ", state was: " << ToString(shardState->State));
+            KQP_STLOG_D(KQPDATA, "Reattached to shard",
+                (shard_id, tabletId),
+                (state, ToString(shardState->State)),
+                (trace_id, TraceId()));
             shardState->State = TShardState::EState::Prepared;
             shardState->ReattachState.Reattached();
             return CheckPrepareCompleted();
         }
 
-        LOG_E("Shard " << tabletId << " transaction lost during reconnect: " << record.GetStatus());
+        KQP_STLOG_E(KQPDATA, "Shard transaction lost during reconnect",
+            (shard_id, tabletId),
+            (status, record.GetStatus()),
+            (trace_id, TraceId()));
 
         CancelProposal(tabletId);
         ReplyUnavailable(TStringBuilder() << "Disconnected from shard " << tabletId);
@@ -692,8 +723,12 @@ private:
             case TShardState::EState::Preparing: {
                 // Disconnected while waiting for initial propose response
 
-                LOG_I("Shard " << msg->TabletId << " propose error, notDelivered: " << msg->NotDelivered
-                    << ", notPrepared: " << notPrepared << ", wasRestart: " << wasRestarting);
+                KQP_STLOG_I(KQPDATA, "Shard propose error",
+                    (shard_id, msg->TabletId),
+                    (last_message_not_delivered, msg->NotDelivered),
+                    (not_prepared, notPrepared),
+                    (was_restart, wasRestarting),
+                    (trace_id, TraceId()));
 
                 if (notPrepared) {
                     CancelProposal(msg->TabletId);
@@ -719,16 +754,20 @@ private:
                 if ((wasRestarting || shardState->ReattachState.ReattachInfo.Reattaching) &&
                     shardState->ReattachState.ShouldReattach(TlsActivationContext->Now()))
                 {
-                    LOG_N("Shard " << msg->TabletId << " delivery problem (already prepared, reattaching in "
-                        << shardState->ReattachState.ReattachInfo.Delay << ")");
+                    KQP_STLOG_N(KQPDATA, "Shard delivery problem (already prepared, reattaching in "
+                        << shardState->ReattachState.ReattachInfo.Delay << ")",
+                        (shard_id, msg->TabletId),
+                        (trace_id, TraceId()));
 
                     Schedule(shardState->ReattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
                     ++shardState->RestartCount;
                     return;
                 }
 
-                LOG_N("Shard " << msg->TabletId << " delivery problem (already prepared)"
-                    << (msg->NotDelivered ? ", last message not delivered" : ""));
+                KQP_STLOG_N(KQPDATA, "Shard delivery problem (already prepared)",
+                    (shard_id, msg->TabletId),
+                    (last_message_not_delivered, msg->NotDelivered),
+                    (trace_id, TraceId()));
 
                 CancelProposal(0);
                 return ReplyUnavailable(TStringBuilder() << "Disconnected from shard " << msg->TabletId);
@@ -746,7 +785,9 @@ private:
             CancelProposal(0);
             TBase::HandleAbortExecution(ev);
         } else {
-            LOG_D("Got TEvAbortExecution from : " << ev->Sender << " but cancelation is not alowed");
+            KQP_STLOG_D(KQPDATA, "Got TEvAbortExecution, but cancellation is not allowed",
+                (sender, ev->Sender),
+                (trace_id, TraceId()));
         }
     }
 
@@ -758,7 +799,9 @@ private:
                  || (state.State == TShardState::EState::Executing && ImmediateTx)))
             {
                 ui64 id = shardId;
-                LOG_D("Send CancelTransactionProposal to shard: " << id);
+                KQP_STLOG_D(KQPDATA, "Send CancelTransactionProposal to shard",
+                    (shard_id, id),
+                    (trace_id, TraceId()));
 
                 state.State = TShardState::EState::Finished;
 
@@ -792,9 +835,11 @@ private:
         }
 
         if (!TxCoordinator || TxCoordinator != coordinator) {
-            LOG_E("Handle TEvProposeTransactionResult: unable to select coordinator. Tx canceled, actorId: " << SelfId()
-                << ", previously selected coordinator: " << TxCoordinator
-                << ", coordinator selected at propose result: " << coordinator);
+            KQP_STLOG_E(KQPDATA, "Handle TEvProposeTransactionResult: unable to select coordinator. Tx canceled",
+                (actor_id, SelfId()),
+                (previously_selected_coordinator, TxCoordinator),
+                (coordinator_selected_at_propose_result, coordinator),
+                (trace_id, TraceId()));
 
             Counters->TxProxyMon->TxResultAborted->Inc();
             ReplyErrorAndDie(Ydb::StatusIds::CANCELLED, MakeIssue(
@@ -840,7 +885,8 @@ private:
                 }
                 message << "[" << err.GetKind() << "] " << err.GetReason() << "; ";
             }
-            LOG_E(message);
+            KQP_STLOG_E(KQPDATA, message,
+                (trace_id, TraceId()));
         }
 
         switch (result.GetStatus()) {
@@ -935,7 +981,8 @@ private:
             TStringBuilder message;
             message << NKikimrTxColumnShard::EResultStatus_Name(result.GetStatus()) << ": ";
             message << "[" << result.GetStatusMessage() << "]" << "; ";
-            LOG_E(message);
+            KQP_STLOG_E(KQPDATA, message,
+                (trace_id, TraceId()));
         }
 
         switch (result.GetStatus()) {
@@ -1031,14 +1078,16 @@ private:
         YQL_ENSURE(!TxManager);
         for (const auto& [_, state] : ShardStates) {
             if (state.State != TShardState::EState::Prepared) {
-                LOG_D("Not all shards are prepared, waiting...");
+                KQP_STLOG_D(KQPDATA, "Not all shards are prepared, waiting...",
+                    (trace_id, TraceId()));
                 return;
             }
         }
 
         Counters->TxProxyMon->TxPrepareSpreadHgram->Collect((LastPrepareReply - FirstPrepareReply).MilliSeconds());
 
-        LOG_D("All shards prepared, become ExecuteState.");
+        KQP_STLOG_D(KQPDATA, "All shards prepared, become ExecuteState.",
+            (trace_id, TraceId()));
         Become(&TKqpDataExecuter::ExecuteState);
         ExecutePlanned();
     }
@@ -1101,7 +1150,8 @@ private:
 
         if (totalReadSize > sizeLimit) {
             auto msg = TStringBuilder() << "Transaction total read size " << totalReadSize << " exceeded limit " << sizeLimit;
-            LOG_N(msg);
+            KQP_STLOG_N(KQPDATA, msg,
+                (trace_id, TraceId()));
             ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, msg));
             return;
@@ -1117,7 +1167,10 @@ private:
 
         NDataIntegrity::LogIntegrityTrails("PlannedTx", "", Request.UserTraceId, TxId, {}, TlsActivationContext->AsActorContext());
 
-        LOG_D("Execute planned transaction, coordinator: " << TxCoordinator << " for " << affectedSet.size() << "shards");
+        KQP_STLOG_D(KQPDATA, "Execute planned transaction",
+            (coordinator, TxCoordinator),
+            (affected_shards_count, affectedSet.size()),
+            (trace_id, TraceId()));
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(ev.Release(), TxCoordinator, /* subscribe */ true));
     }
 
@@ -1166,9 +1219,10 @@ private:
     void HandleExecute(TEvPersQueue::TEvProposeTransactionResult::TPtr& ev) {
         NKikimrPQ::TEvProposeTransactionResult& event = ev->Get()->Record;
 
-        LOG_D("Got propose result" <<
-              ", topic tablet: " << event.GetOrigin() <<
-              ", status: " << NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event.GetStatus()));
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (topic_tablet_id, event.GetOrigin()),
+            (status, NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(event.GetStatus())),
+            (trace_id, TraceId()));
 
         TShardState *state = ShardStates.FindPtr(event.GetOrigin());
         YQL_ENSURE(state);
@@ -1199,7 +1253,9 @@ private:
             }
             TBase::HandleAbortExecution(ev);
         } else {
-            LOG_D("Got TEvAbortExecution from : " << ev->Sender << " but cancelation is not alowed");
+            KQP_STLOG_D(KQPDATA, "Got TEvAbortExecution, but cancellation is not allowed",
+                (sender, ev->Sender),
+                (trace_id, TraceId()));
         }
     }
 
@@ -1219,9 +1275,11 @@ private:
         TShardState* shardState = ShardStates.FindPtr(shardId);
         YQL_ENSURE(shardState);
 
-        LOG_D("Got propose result, shard: " << shardId << ", status: "
-            << NKikimrTxColumnShard::EResultStatus_Name(res->Record.GetStatus())
-            << ", error: " << res->Record.GetStatusMessage());
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (shard_id, shardId),
+            (status, NKikimrTxColumnShard::EResultStatus_Name(res->Record.GetStatus())),
+            (error, res->Record.GetStatusMessage()),
+            (trace_id, TraceId()));
 
 //        if (Stats) {
 //            Stats->AddDatashardStats(std::move(*res->Record.MutableComputeActorStats()),
@@ -1270,18 +1328,20 @@ private:
         NYql::IssuesFromMessage(res->Record.GetIssues(), issues);
 
         NDataIntegrity::LogIntegrityTrails("Execute", Request.UserTraceId, ev, TlsActivationContext->AsActorContext());
-        LOG_D("Recv EvWriteResult (execute) from ShardID=" << shardId
-            << ", Status=" << NKikimrDataEvents::TEvWriteResult::EStatus_Name(ev->Get()->GetStatus())
-            << ", TxId=" << ev->Get()->Record.GetTxId()
-            << ", Locks= " << [&]() {
+        KQP_STLOG_D(KQPDATA, "Recv EvWriteResult (execute)",
+            (shard_id, shardId),
+            (status, NKikimrDataEvents::TEvWriteResult::EStatus_Name(ev->Get()->GetStatus())),
+            (tx_id, ev->Get()->Record.GetTxId()),
+            (locks, [&]() {
                 TStringBuilder builder;
                 for (const auto& lock : ev->Get()->Record.GetTxLocks()) {
                     builder << lock.ShortDebugString();
                 }
-                return builder;
-            }()
-            << ", Cookie=" << ev->Cookie
-            << ", error=" << issues.ToString());
+                return TString(builder);
+            }()),
+            (cookie, ev->Cookie),
+            (error, issues.ToString()),
+            (trace_id, TraceId()));
 
         if (Stats) {
             Stats->AddDatashardStats(std::move(*res->Record.MutableTxStats()));
@@ -1309,7 +1369,8 @@ private:
                 return;
             }
             case NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN: {
-                LOG_D("Broken locks: " << res->Record.DebugString());
+                KQP_STLOG_D(KQPDATA, "Broken locks: " << res->Record.DebugString(),
+                    (trace_id, TraceId()));
                 YQL_ENSURE(shardState->State == TShardState::EState::Executing);
                 shardState->State = TShardState::EState::Finished;
                 Counters->TxProxyMon->TxResultAborted->Inc();
@@ -1346,9 +1407,11 @@ private:
         YQL_ENSURE(shardState);
 
         NDataIntegrity::LogIntegrityTrails("Execute", Request.UserTraceId, ev, TlsActivationContext->AsActorContext());
-        LOG_D("Got propose result, shard: " << shardId << ", status: "
-            << NKikimrTxDataShard::TEvProposeTransactionResult_EStatus_Name(res->GetStatus())
-            << ", error: " << res->GetError());
+        KQP_STLOG_D(KQPDATA, "Got propose result",
+            (shard_id, shardId),
+            (status, NKikimrTxDataShard::TEvProposeTransactionResult_EStatus_Name(res->GetStatus())),
+            (error, res->GetError()),
+            (trace_id, TraceId()));
 
         if (Stats) {
             Stats->AddDatashardStats(
@@ -1366,7 +1429,10 @@ private:
                 Counters->TxProxyMon->ResultsReceivedSize->Add(res->GetTxResult().size());
 
                 for (auto& lock : res->Record.GetTxLocks()) {
-                    LOG_D("Shard " << shardId << " completed, store lock " << lock.ShortDebugString());
+                    KQP_STLOG_D(KQPDATA, "Shard completed, store lock",
+                        (shard_id, shardId),
+                        (lock, lock.ShortDebugString()),
+                        (trace_id, TraceId()));
                     Locks.emplace_back(std::move(lock));
                 }
 
@@ -1376,7 +1442,8 @@ private:
                 return;
             }
             case NKikimrTxDataShard::TEvProposeTransactionResult::LOCKS_BROKEN: {
-                LOG_D("Broken locks: " << res->Record.DebugString());
+                KQP_STLOG_D(KQPDATA, "Broken locks: " << res->Record.DebugString(),
+                    (trace_id, TraceId()));
 
                 YQL_ENSURE(shardState->State == TShardState::EState::Executing);
                 shardState->State = TShardState::EState::Finished;
@@ -1411,8 +1478,11 @@ private:
         auto* shardState = ShardStates.FindPtr(shardId);
         YQL_ENSURE(shardState, "restart tx event from unknown tabletId: " << shardId << ", tx: " << TxId);
 
-        LOG_D("Got transaction restart event from tabletId: " << shardId << ", state: " << ToString(shardState->State)
-            << ", txPlanned: " << TxPlanned);
+        KQP_STLOG_D(KQPDATA, "Got transaction restart event",
+            (tablet_id, shardId),
+            (state, ToString(shardState->State)),
+            (tx_planned, TxPlanned),
+            (trace_id, TraceId()));
 
         switch (shardState->State) {
             case TShardState::EState::Preparing:
@@ -1453,14 +1523,20 @@ private:
 
         if (record.GetStatus() == NKikimrProto::OK) {
             // Transaction still exists at this shard
-            LOG_N("Reattached to shard " << tabletId << ", state was: " << ToString(shardState->State));
+            KQP_STLOG_N(KQPDATA, "Reattached to shard",
+                (shard_id, tabletId),
+                (shard_state, ToString(shardState->State)),
+                (trace_id, TraceId()));
             shardState->ReattachState.Reattached();
 
             CheckExecutionComplete();
             return;
         }
 
-        LOG_E("Shard " << tabletId << " transaction lost during reconnect: " << record.GetStatus());
+        KQP_STLOG_E(KQPDATA, "Transaction lost during reconnect",
+            (ShardId, tabletId),
+            (status, record.GetStatus()),
+            (trace_id, TraceId()));
 
         ReplyTxStateUnknown(tabletId);
     }
@@ -1470,7 +1546,9 @@ private:
         auto* shardState = ShardStates.FindPtr(tabletId);
         YQL_ENSURE(shardState);
 
-        LOG_I("Reattach to shard " << tabletId);
+        KQP_STLOG_I(KQPDATA, "Reattach to shard",
+            (ShardId, tabletId),
+            (trace_id, TraceId()));
 
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, TxId),
@@ -1479,7 +1557,9 @@ private:
 
     void HandleExecute(TEvTxProxy::TEvProposeTransactionStatus::TPtr &ev) {
         TEvTxProxy::TEvProposeTransactionStatus* res = ev->Get();
-        LOG_D("Got transaction status, status: " << res->GetStatus());
+        KQP_STLOG_D(KQPDATA, "Got transaction status",
+            (status, res->GetStatus()),
+            (trace_id, TraceId()));
 
         switch (res->GetStatus()) {
             case TEvTxProxy::TEvProposeTransactionStatus::EStatus::StatusAccepted:
@@ -1517,12 +1597,18 @@ private:
     void HandleExecute(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         TEvPipeCache::TEvDeliveryProblem* msg = ev->Get();
 
-        LOG_D("DeliveryProblem to shard " << msg->TabletId << ", notDelivered: " << msg->NotDelivered
-            << ", txPlanned: " << TxPlanned << ", coordinator: " << TxCoordinator);
+        KQP_STLOG_D(KQPDATA, "DeliveryProblem to shard",
+            (ShardId, msg->TabletId),
+            (last_message_not_delivered, msg->NotDelivered),
+            (tx_planned, TxPlanned),
+            (coordinator, TxCoordinator),
+            (trace_id, TraceId()));
 
         if (msg->TabletId == TxCoordinator) {
             if (msg->NotDelivered) {
-                LOG_E("Not delivered to coordinator " << msg->TabletId << ", abort execution");
+                KQP_STLOG_E(KQPDATA, "Not delivered to coordinator, abort execution",
+                    (tablet_id, msg->TabletId),
+                    (trace_id, TraceId()));
                 CancelProposal(0);
                 return ReplyUnavailable("Delivery problem: could not plan transaction.");
             }
@@ -1532,7 +1618,9 @@ private:
                 return;
             }
 
-            LOG_E("Delivery problem to coordinator " << msg->TabletId << ", abort execution");
+            KQP_STLOG_E(KQPDATA, "Delivery problem to coordinator, abort execution",
+                (tablet_id, msg->TabletId),
+                (trace_id, TraceId()));
             return ReplyTxStateUnknown(msg->TabletId);
         }
 
@@ -1543,8 +1631,12 @@ private:
 
         switch (shardState->State) {
             case TShardState::EState::Prepared: // is it correct?
-                LOG_E("DeliveryProblem to shard " << msg->TabletId << ", notDelivered: " << msg->NotDelivered
-                    << ", txPlanned: " << TxPlanned << ", coordinator: " << TxCoordinator);
+                KQP_STLOG_E(KQPDATA, "DeliveryProblem to shard",
+                    (ShardId, msg->TabletId),
+                    (last_message_not_delivered, msg->NotDelivered),
+                    (tx_planned, TxPlanned),
+                    (coordinator, TxCoordinator),
+                    (trace_id, TraceId()));
                 Y_DEBUG_ABORT_UNLESS(false);
                 // Proceed with query processing
                 [[fallthrough]];
@@ -1552,16 +1644,20 @@ private:
                 if ((wasRestarting || shardState->ReattachState.ReattachInfo.Reattaching) &&
                      shardState->ReattachState.ShouldReattach(TlsActivationContext->Now()))
                 {
-                    LOG_N("Shard " << msg->TabletId << " lost pipe while waiting for reply (reattaching in "
-                        << shardState->ReattachState.ReattachInfo.Delay << ")");
+                    KQP_STLOG_N(KQPDATA, "Lost pipe while waiting for reply (reattaching in "
+                        << shardState->ReattachState.ReattachInfo.Delay << ")",
+                        (tablet_id, msg->TabletId),
+                        (trace_id, TraceId()));
 
                     Schedule(shardState->ReattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(msg->TabletId));
                     ++shardState->RestartCount;
                     return;
                 }
 
-                LOG_N("Shard " << msg->TabletId << " lost pipe while waiting for reply"
-                    << (msg->NotDelivered ? " (last message not delivered)" : ""));
+                KQP_STLOG_N(KQPDATA, "Lost pipe while waiting for reply",
+                    (ShardId, msg->TabletId),
+                    (last_message_not_delivered, msg->NotDelivered),
+                    (trace_id, TraceId()));
 
                 return ReplyTxStateUnknown(msg->TabletId);
             }
@@ -1649,12 +1745,14 @@ private:
         auto locksCount = dataTransaction.GetKqpTransaction().GetLocks().LocksSize();
         shardState.DatashardState->ShardReadLocks = locksCount > 0;
 
-        LOG_D("State: " << CurrentStateFuncName()
-            << ", Executing KQP transaction on shard: " << shardId
-            << ", tasks: [" << JoinStrings(shardState.TaskIds.begin(), shardState.TaskIds.end(), ",") << "]"
-            << ", lockTxId: " << lockTxId
-            << ", locks: " << dataTransaction.GetKqpTransaction().GetLocks().ShortDebugString()
-            << ", immediate: " << ImmediateTx);
+        KQP_STLOG_D(KQPDATA, "Executing KQP transaction on shard",
+            (state, CurrentStateFuncName()),
+            (shard_id, shardId),
+            (tasks, JoinStrings(shardState.TaskIds.begin(), shardState.TaskIds.end(), ",")),
+            (lock_tx_id, lockTxId),
+            (locks, dataTransaction.GetKqpTransaction().GetLocks().ShortDebugString()),
+            (immediate, ImmediateTx),
+            (trace_id, TraceId()));
 
         std::unique_ptr<IEventBase> ev;
         {
@@ -1692,7 +1790,9 @@ private:
         }
         auto traceId = ExecuterSpan.GetTraceId();
 
-        LOG_D("ExecuteDatashardTransaction traceId.verbosity: " << std::to_string(traceId.GetVerbosity()));
+        KQP_STLOG_D(KQPDATA, "ExecuteDatashardTransaction",
+            (trace_id_verbosity, std::to_string(traceId.GetVerbosity())),
+            (trace_id, TraceId()));
 
         Send(MakePipePerNodeCacheID(GetUseFollowers()), new TEvPipeCache::TEvForward(ev.release(), shardId, true), 0, 0, std::move(traceId));
 
@@ -1717,10 +1817,12 @@ private:
 
         evWriteTransaction->Record.SetOverloadSubscribe(++shardState.OverloadSeqNo);
 
-        LOG_D("State: " << CurrentStateFuncName()
-            << ", Executing EvWrite (PREPARE) on shard: " << shardId
-            << ", TxId: " << TxId
-            << ", locks: " << evWriteTransaction->Record.GetLocks().ShortDebugString());
+        KQP_STLOG_D(KQPDATA, "Executing EvWrite (PREPARE) on shard",
+            (state, CurrentStateFuncName()),
+            (shard_id, shardId),
+            (tx_id, TxId),
+            (locks, evWriteTransaction->Record.GetLocks().ShortDebugString()),
+            (trace_id, TraceId()));
 
         auto traceId = ExecuterSpan.GetTraceId();
 
@@ -1732,25 +1834,30 @@ private:
             for (const auto& shard : shards) {
                 builder << shard << " ";
             }
-            return builder;
+            return TString(builder);
         };
 
-        LOG_D("Send EvWrite to ShardID=" << shardId
-            << ", TxId=" << evWriteTransaction->Record.GetTxId()
-            << ", TxMode=" << evWriteTransaction->Record.GetTxMode()
-            << ", LockTxId=" << evWriteTransaction->Record.GetLockTxId() << ", LockNodeId=" << evWriteTransaction->Record.GetLockNodeId()
-            << ", LocksOp=" << NKikimrDataEvents::TKqpLocks::ELocksOp_Name(evWriteTransaction->Record.GetLocks().GetOp())
-            << ", SendingShards=" << shardsToString(evWriteTransaction->Record.GetLocks().GetSendingShards())
-            << ", ReceivingShards=" << shardsToString(evWriteTransaction->Record.GetLocks().GetReceivingShards())
-            << ", Locks= " << [&]() {
+        KQP_STLOG_D(KQPDATA, "Send EvWrite to shard",
+            (shard_id, shardId),
+            (tx_id, evWriteTransaction->Record.GetTxId()),
+            (tx_mode, evWriteTransaction->Record.GetTxMode()),
+            (lock_tx_id, evWriteTransaction->Record.GetLockTxId()),
+            (lock_node_id, evWriteTransaction->Record.GetLockNodeId()),
+            (locks_op, NKikimrDataEvents::TKqpLocks::ELocksOp_Name(evWriteTransaction->Record.GetLocks().GetOp())),
+            (sending_shards, shardsToString(evWriteTransaction->Record.GetLocks().GetSendingShards())),
+            (receiving_shards, shardsToString(evWriteTransaction->Record.GetLocks().GetReceivingShards())),
+            (locks, [&]() {
                 TStringBuilder builder;
                 for (const auto& lock : evWriteTransaction->Record.GetLocks().GetLocks()) {
                     builder << lock.ShortDebugString();
                 }
-                return builder;
-            }());
+                return TString(builder);
+            }()),
+            (trace_id, TraceId()));
 
-        LOG_D("ExecuteEvWriteTransaction traceId.verbosity: " << std::to_string(traceId.GetVerbosity()));
+        KQP_STLOG_D(KQPDATA, "ExecuteEvWriteTransaction",
+            (trace_id_verbosity, std::to_string(traceId.GetVerbosity())),
+            (trace_id, TraceId()));
 
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(evWriteTransaction.release(), shardId, true), 0, 0, std::move(traceId));
     }
@@ -1774,7 +1881,9 @@ private:
 
     void HandleResolve(TEvPrivate::TEvResourcesSnapshot::TPtr& ev) {
         if (ev->Get()->Snapshot.empty()) {
-            LOG_E("Can not find default state storage group for database " << Database);
+            KQP_STLOG_E(KQPDATA, "Can not find default state storage group for database",
+                (database, Database),
+                (trace_id, TraceId()));
         }
         ResourcesSnapshot = std::move(ev->Get()->Snapshot);
         ResourceSnapshotRequired = false;
@@ -1878,7 +1987,8 @@ private:
                     }
 
                     if (error) {
-                        LOG_E(*error);
+                        KQP_STLOG_E(KQPDATA, *error,
+                            (trace_id, TraceId()));
                         ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                             YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, *error));
                         return;
@@ -1888,7 +1998,8 @@ private:
                 if ((stageInfo.Meta.IsOlap() && HasDmlOperationOnOlap(tx.Body->GetType(), stage))) {
                     auto error = TStringBuilder()
                         << "Data manipulation queries with column-oriented tables are supported only by API QueryService.";
-                    LOG_E(error);
+                    KQP_STLOG_E(KQPDATA, error,
+                        (trace_id, TraceId()));
                     ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                         YqlIssue({}, NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, error));
                     return;
@@ -1937,7 +2048,9 @@ private:
         }
 
         if (computeTasks.size() > Request.MaxComputeActors) {
-            LOG_N("Too many compute actors: " << computeTasks.size());
+            KQP_STLOG_N(KQPDATA, "Too many compute actors",
+                (count, computeTasks.size()),
+                (trace_id, TraceId()));
             ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, TIssuesIds::KIKIMR_PRECONDITION_FAILED, TStringBuilder()
                     << "Requested too many execution units: " << computeTasks.size()));
@@ -1951,7 +2064,10 @@ private:
         const size_t shards = datashardTasks.size() + sourceScanPartitionsCount;
 
         if (shardsLimit > 0 && shards > shardsLimit) {
-            LOG_W("Too many affected shards: datashardTasks=" << shards << ", limit: " << shardsLimit);
+            KQP_STLOG_W(KQPDATA, "Too many affected shards",
+                (datashard_tasks, shards),
+                (limit, shardsLimit),
+                (trace_id, TraceId()));
             Counters->TxProxyMon->TxResultError->Inc();
             ReplyErrorAndDie(Ydb::StatusIds::PRECONDITION_FAILED,
                 YqlIssue({}, TIssuesIds::KIKIMR_PRECONDITION_FAILED, TStringBuilder()
@@ -2126,7 +2242,9 @@ private:
             }
 
             if ((HasOlapTable || HasDatashardSourceScan) && shardIds) {
-                LOG_D("Start resolving tablets nodes... (" << shardIds.size() << ")");
+                KQP_STLOG_D(KQPDATA, "Start resolving tablets nodes...",
+                    (shard_ids_count, shardIds.size()),
+                    (trace_id, TraceId()));
                 ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::ExecuterShardsResolve, ExecuterSpan.GetTraceId(), "WaitForShardsResolve", NWilson::EFlags::AUTO_END);
                 auto kqpShardsResolver = CreateKqpShardsResolver(
                     this->SelfId(), TxId, false, std::move(shardIds));
@@ -2158,7 +2276,8 @@ private:
             auto longTxService = NLongTxService::MakeLongTxServiceID(SelfId().NodeId());
             Send(longTxService, new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(Database));
 
-            LOG_T("Create temporary mvcc snapshot, become WaitSnapshotState");
+            KQP_STLOG_T(KQPDATA, "Create temporary mvcc snapshot, become WaitSnapshotState",
+                (trace_id, TraceId()));
             Become(&TKqpDataExecuter::WaitSnapshotState);
             ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::DataExecuterAcquireSnapshot, ExecuterSpan.GetTraceId(), "WaitForSnapshot");
 
@@ -2187,8 +2306,11 @@ private:
     void Handle(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult::TPtr& ev) {
         auto& record = ev->Get()->Record;
 
-        LOG_T("read snapshot result: " << record.GetStatus() << ", step: " << record.GetSnapshotStep()
-            << ", tx id: " << record.GetSnapshotTxId());
+        KQP_STLOG_T(KQPDATA, "Read snapshot result",
+            (status, record.GetStatus()),
+            (step, record.GetSnapshotStep()),
+            (tx_id, record.GetSnapshotTxId()),
+            (trace_id, TraceId()));
 
         if (record.GetStatus() != Ydb::StatusIds::SUCCESS) {
             ExecuterStateSpan.EndError(TStringBuilder() << Ydb::StatusIds::StatusCode_Name(record.GetStatus()));
@@ -2208,12 +2330,6 @@ private:
     using TTopicTabletTxs = NTopic::TTopicOperationTransactions;
 
     void ContinueExecute() {
-        if (Stats) {
-            //Stats->AffectedShards = datashardTxs.size();
-            Stats->DatashardStats.reserve(DatashardTxs.size());
-            //Stats->ComputeStats.reserve(computeTasks.size());
-        }
-
         StartCheckpointCoordinator();
         ExecuteTasks();
 
@@ -2223,12 +2339,15 @@ private:
 
         ExecuterStateSpan = NWilson::TSpan(TWilsonKqp::DataExecuterRunTasks, ExecuterSpan.GetTraceId(), "RunTasks", NWilson::EFlags::AUTO_END);
         if (ImmediateTx) {
-            LOG_D("ActorState: " << CurrentStateFuncName()
-                << ", immediate tx, become ExecuteState");
+            KQP_STLOG_D(KQPDATA, "Immediate tx, become ExecuteState",
+                (current_state, CurrentStateFuncName()),
+                (immediate, true),
+                (trace_id, TraceId()));
             Become(&TKqpDataExecuter::ExecuteState);
         } else {
-            LOG_D("ActorState: " << CurrentStateFuncName()
-                << ", not immediate tx, become PrepareState");
+            KQP_STLOG_D(KQPDATA, "Not immediate tx, become PrepareState",
+                (current_state, CurrentStateFuncName()),
+                (trace_id, TraceId()));
             Become(&TKqpDataExecuter::PrepareState);
         }
     }
@@ -2609,18 +2728,21 @@ private:
             ExecuteTopicTabletTransactions(TopicTxs);
         }
 
-        LOG_I("Total tasks: " << TasksGraph.GetTasks().size()
-            << ", readonly: " << ReadOnlyTx
-            << ", datashardTxs: " << DatashardTxs.size()
-            << ", evWriteTxs: " << EvWriteTxs.size()
-            << ", topicTxs: " << Request.TopicOperations.GetSize()
-            << ", volatile: " << VolatileTx
-            << ", immediate: " << ImmediateTx
-            << ", pending compute tasks: " << (Planner ? Planner->GetPendingComputeTasks().size() : 0)
-            << ", useFollowers: " << GetUseFollowers());
+        KQP_STLOG_I(KQPDATA, "Total tasks",
+            (total_tasks, TasksGraph.GetTasks().size()),
+            (read_only, ReadOnlyTx),
+            (datashard_txs, DatashardTxs.size()),
+            (ev_write_txs, EvWriteTxs.size()),
+            (topic_txs, Request.TopicOperations.GetSize()),
+            (volatile, VolatileTx),
+            (immediate, ImmediateTx),
+            (pending_compute_tasks, Planner ? Planner->GetPendingComputeTasks().size() : 0),
+            (use_followers, GetUseFollowers()),
+            (trace_id, TraceId()));
 
         // error
-        LOG_T("Updating channels after the creation of compute actors");
+        KQP_STLOG_T(KQPDATA, "Updating channels after the creation of compute actors",
+            (trace_id, TraceId()));
         Y_ENSURE(Planner);
         THashMap<TActorId, THashSet<ui64>> updates;
         for (ui64 taskId : ComputeTasks) {
@@ -2661,10 +2783,14 @@ private:
             ev->Record.SetTxId(TxId);
 
             auto traceId = ExecuterSpan.GetTraceId();
-            LOG_D("ExecuteTopicTabletTransaction traceId.verbosity: " << std::to_string(traceId.GetVerbosity()));
+            KQP_STLOG_D(KQPDATA, "ExecuteTopicTabletTransaction",
+                (trace_id_verbosity, std::to_string(traceId.GetVerbosity())),
+                (trace_id, TraceId()));
 
-            LOG_D("Executing KQP transaction on topic tablet: " << tabletId
-                  << ", writeId: " << writeId);
+            KQP_STLOG_D(KQPDATA, "Executing KQP transaction on topic tablet",
+                (tablet_id, tabletId),
+                (write_id, writeId),
+                (trace_id, TraceId()));
 
             Send(MakePipePerNodeCacheID(false),
                  new TEvPipeCache::TEvForward(ev.release(), tabletId, true),
@@ -2688,12 +2814,15 @@ private:
     void Shutdown() override {
         if (Planner) {
             if (Planner->GetPendingComputeTasks().empty() && Planner->GetPendingComputeActors().empty()) {
-                LOG_I("Shutdown immediately - nothing to wait");
+                KQP_STLOG_I(KQPDATA, "Shutdown immediately - nothing to wait",
+                    (trace_id, TraceId()));
                 PassAway();
             } else {
                 this->Become(&TThis::WaitShutdownState);
-                LOG_I("Waiting for shutdown of " << Planner->GetPendingComputeTasks().size() << " tasks and "
-                    << Planner->GetPendingComputeActors().size() << " compute actors");
+                KQP_STLOG_I(KQPDATA, "Waiting for shutdown",
+                    (pending_tasks, Planner->GetPendingComputeTasks().size()),
+                    (pending_compute_actors, Planner->GetPendingComputeActors().size()),
+                    (trace_id, TraceId()));
                 TActivationContext::Schedule(WaitCAStatsTimeout, new IEventHandle(SelfId(), SelfId(), new TEvents::TEvPoison));
             }
         } else {
@@ -2729,7 +2858,9 @@ private:
             hFunc(TEvents::TEvPoison, HandleShutdown);
             hFunc(TEvDq::TEvAbortExecution, HandleShutdown);
             default:
-                LOG_E("Unexpected event while waiting for shutdown: " << ev->GetTypeName()); // ignore all other events
+                KQP_STLOG_E(KQPDATA, "Unexpected event while waiting for shutdown",
+                    (event_type, ev->GetTypeName()), // ignore all other events
+                    (trace_id, TraceId()));
         }
     }
 
@@ -2743,11 +2874,14 @@ private:
 
     void HandleShutdown(TEvInterconnect::TEvNodeDisconnected::TPtr& ev) {
         const auto nodeId = ev->Get()->NodeId;
-        LOG_N("Node has disconnected while shutdown: " << nodeId);
+        KQP_STLOG_N(KQPDATA, "Node has disconnected while shutdown",
+            (node_id, nodeId),
+            (trace_id, TraceId()));
 
         YQL_ENSURE(Planner);
 
         for (const auto& task : TasksGraph.GetTasks()) {
+            // TODO: is Meta.NodeId assigned real NodeId where task is executed?
             if (task.Meta.NodeId == nodeId && !task.Meta.Completed) {
                 if (task.ComputeActorId) {
                     Planner->CompletedCA(task.Id, task.ComputeActorId);
@@ -2765,7 +2899,9 @@ private:
 
     void HandleShutdown(TEvents::TEvPoison::TPtr& ev) {
         // Self-poison means timeout - don't wait anymore.
-        LOG_I("Timed out on waiting for Compute Actors to finish - forcing shutdown. Sender: " << ev->Sender);
+        KQP_STLOG_I(KQPDATA, "Timed out on waiting for Compute Actors to finish - forcing shutdown",
+            (Sender, ev->Sender),
+            (trace_id, TraceId()));
 
         if (ev->Sender == SelfId()) {
             FillLocksFromExtraData();
@@ -2781,13 +2917,16 @@ private:
         // In case of external timeout the response is already sent to the client - no need to wait for stats.
         if (statusCode == Ydb::StatusIds::TIMEOUT) {
             FillLocksFromExtraData();
-            LOG_I("External timeout while waiting for Compute Actors to finish - forcing shutdown. Sender: " << ev->Sender);
+            KQP_STLOG_I(KQPDATA, "External timeout while waiting for Compute Actors to finish - forcing shutdown",
+                (Sender, ev->Sender),
+                (trace_id, TraceId()));
             PassAway();
         }
     }
 
     void Handle(NFq::TEvCheckpointCoordinator::TEvZeroCheckpointDone::TPtr& ev) {
-        LOG_D("Coordinator saved zero checkpoint");
+        KQP_STLOG_D(KQPDATA, "Coordinator saved zero checkpoint",
+            (trace_id, TraceId()));
         Send(CheckpointCoordinatorId, new NFq::TEvCheckpointCoordinator::TEvRunGraph());
 
         if (const auto context = GetUserRequestContext()) {
@@ -2796,7 +2935,9 @@ private:
     }
 
     void Handle(NFq::TEvCheckpointCoordinator::TEvRaiseTransientIssues::TPtr& ev) {
-        LOG_N("TEvRaiseTransientIssues from checkpoint coordinator: " << ev->Get()->TransientIssues.ToOneLineString());
+        KQP_STLOG_N(KQPDATA, "TEvRaiseTransientIssues from checkpoint coordinator",
+            (TransientIssues, ev->Get()->TransientIssues.ToOneLineString()),
+            (trace_id, TraceId()));
     }
 
     void StartCheckpointCoordinator() {
@@ -2811,7 +2952,29 @@ private:
         }
 
         FederatedQuery::StreamingDisposition streamingDisposition;
-        streamingDisposition.mutable_from_last_checkpoint()->set_force(true);
+        if (const auto disposition = context->StreamingDisposition) {
+            switch (disposition->GetDispositionCase()) {
+                case NYql::NPq::NProto::StreamingDisposition::kOldest:
+                    *streamingDisposition.mutable_oldest() = disposition->oldest();
+                    break;
+                case NYql::NPq::NProto::StreamingDisposition::kFresh:
+                    *streamingDisposition.mutable_fresh() = disposition->fresh();
+                    break;
+                case NYql::NPq::NProto::StreamingDisposition::kFromTime:
+                    *streamingDisposition.mutable_from_time()->mutable_timestamp() = disposition->from_time().timestamp();
+                    break;
+                case NYql::NPq::NProto::StreamingDisposition::kTimeAgo:
+                    *streamingDisposition.mutable_time_ago()->mutable_duration() = disposition->time_ago().duration();
+                    break;
+                case NYql::NPq::NProto::StreamingDisposition::kFromLastCheckpoint:
+                    streamingDisposition.mutable_from_last_checkpoint()->set_force(disposition->from_last_checkpoint().force());
+                    break;
+                case NYql::NPq::NProto::StreamingDisposition::DISPOSITION_NOT_SET:
+                    break;
+            }
+        } else {
+            streamingDisposition.mutable_from_last_checkpoint()->set_force(true);
+        }
 
         const auto stateLoadMode = Request.QueryPhysicalGraph && Request.QueryPhysicalGraph->GetZeroCheckpointSaved()
             ? FederatedQuery::FROM_LAST_CHECKPOINT
@@ -2838,14 +3001,16 @@ private:
             graphParams,
             stateLoadMode,
             streamingDisposition).Release());
-        LOG_D("Created new CheckpointCoordinator (" << CheckpointCoordinatorId << ")"
-            << ", execution id " << context->CurrentExecutionId
-            << ", checkpoint id " << checkpointId << ", generation " << Generation
-            << ", state load mode " << FederatedQuery::StateLoadMode_Name(stateLoadMode)
-            << ", streaming disposition " << streamingDisposition.ShortDebugString()
-            << ", has QueryPhysicalGraph " << (Request.QueryPhysicalGraph != nullptr)
-            << ", enabled watermarks " << (Request.QueryPhysicalGraph ? Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetEnableWatermarks() : false)
-        );
+        KQP_STLOG_D(KQPDATA, "Created new CheckpointCoordinator",
+            (CheckpointCoordinatorId, CheckpointCoordinatorId),
+            (ExecutionId, context->CurrentExecutionId),
+            (CheckpointId, checkpointId),
+            (Generation, Generation),
+            (StateLoadMode, FederatedQuery::StateLoadMode_Name(stateLoadMode)),
+            (StreamingDisposition, streamingDisposition.ShortDebugString()),
+            (HasQueryPhysicalGraph, Request.QueryPhysicalGraph != nullptr),
+            (EnableWatermarks, Request.QueryPhysicalGraph ? Request.QueryPhysicalGraph->GetPreparedQuery().GetPhysicalQuery().GetEnableWatermarks() : false),
+            (trace_id, TraceId()));
     }
 
 private:

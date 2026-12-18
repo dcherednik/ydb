@@ -58,6 +58,9 @@ public:
     {
         CurrentMonitoringPort = KikimrRunConfig.AppConfig.GetMonitoringConfig().GetMonitoringPort();
         CurrentWorkerName = TStringBuilder() << FQDNHostName() << ":" << CurrentMonitoringPort;
+        Proto2JsonConfig
+            .SetFormatOutput(false)
+            .SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName);
     }
 
     void Bootstrap(const TActorContext& ctx) {
@@ -100,14 +103,14 @@ public:
                 .RelPath = "viewer",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = databaseAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "viewer/capabilities",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = false,
+                .AuthMode = TMon::EAuthMode::Disabled,
             });
             mon->RegisterActorPage({
                 .Title = "Viewer",
@@ -120,60 +123,63 @@ public:
                 .RelPath = "monitoring",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = false,
+                .AuthMode = TMon::EAuthMode::Disabled,
             });
             mon->RegisterActorPage({
                 .RelPath = "counters/hosts",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = false,
+                .AuthMode = TMon::EAuthMode::Disabled,
             });
+            // For healthcheck, always extract token if enforce_user_token_requirement is enabled, so access can be checked in handler.
+            const bool enforceUserToken = KikimrRunConfig.AppConfig.GetDomainsConfig().GetSecurityConfig().GetEnforceUserTokenRequirement();
             mon->RegisterActorPage({
                 .RelPath = "healthcheck",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = false, // auth is checked inside handler
+                .AuthMode = enforceUserToken ? TMon::EAuthMode::ExtractOnly : TMon::EAuthMode::Disabled,
+                .AllowedSIDs = enforceUserToken ? databaseAllowedSIDs : TVector<TString>(),
             });
             mon->RegisterActorPage({
                 .RelPath = "vdisk",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = viewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "pdisk",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = viewerAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "operation",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = databaseAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "query",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = databaseAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "scheme",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = databaseAllowedSIDs,
             });
             mon->RegisterActorPage({
                 .RelPath = "storage",
                 .ActorSystem = ctx.ActorSystem(),
                 .ActorId = ctx.SelfID,
-                .UseAuth = true,
+                .AuthMode = TMon::EAuthMode::Enforce,
                 .AllowedSIDs = databaseAllowedSIDs,
             });
             if (!KikimrRunConfig.AppConfig.GetMonitoringConfig().GetHideHttpEndpoint()) {
@@ -215,7 +221,7 @@ public:
                     mon->RegisterActorHandler({
                         .Path = name,
                         .Handler = ctx.SelfID,
-                        .UseAuth = true,
+                        .AuthMode = TMon::EAuthMode::Enforce,
                         .AllowedSIDs = databaseAllowedSIDs,
                     });
                 }
@@ -312,8 +318,9 @@ public:
         return result;
     }
 
-    void TranslateFromBSC2Human(const NKikimrBlobStorage::TConfigResponse& response, const TRequestState& request, TString& bscError, bool& forceRetryPossible) override {
-        forceRetryPossible = false;
+    void BSCError2JSON(const NKikimrBlobStorage::TConfigResponse& response, const TRequestState& request, NJson::TJsonValue& json, bool forced) override {
+        bool forceRetryPossible = false;
+        TString bscError;
         if (response.GroupsGetDisintegratedSize()) {
             bscError = TStringBuilder() << "Running this operation will cause " << GetGroupList(response.GetGroupsGetDisintegrated()) << " to become unavailable";
             forceRetryPossible = CheckAccessAdministration(request);
@@ -326,6 +333,11 @@ public:
             for (auto& failParam: lastStatus.GetFailParam()) {
                 if (failParam.HasGroupId()) {
                     groups.emplace_back(failParam.GetGroupId());
+                } else if (failParam.HasGroupMapperError()) {
+                    const auto& gme = failParam.GetGroupMapperError();
+                    NJson::TJsonValue gmeJson;
+                    NProtobufJson::Proto2Json(gme, gmeJson, Proto2JsonConfig);
+                    json["groupMapperError"] = std::move(gmeJson);
                 }
             }
             if (lastStatus.GetFailReason() == NKikimrBlobStorage::TConfigResponse::TStatus::kMayGetDegraded) {
@@ -340,6 +352,10 @@ public:
         }
         if (bscError.empty()) {
             bscError = response.GetErrorDescription();
+        }
+        json["error"] = bscError;
+        if (forceRetryPossible && !forced) {
+            json["forceRetryPossible"] = true;
         }
     }
 
@@ -453,6 +469,7 @@ private:
     TString AllowOrigin;
     ui32 CurrentMonitoringPort;
     TString CurrentWorkerName;
+    NProtobufJson::TProto2JsonConfig Proto2JsonConfig;
 
     void Handle(TEvents::TEvWakeup::TPtr&) {
         DeleteOldSharedCacheData();

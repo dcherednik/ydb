@@ -34,6 +34,7 @@ SRCS(
     counters_ut.cpp
     pqtablet_mock.cpp
     internals_ut.cpp
+    inflight_limiter_ut.cpp
     make_config.cpp
     metering_sink_ut.cpp
     partition_chooser_ut.cpp
@@ -41,7 +42,6 @@ SRCS(
     partition_ut.cpp
     partitiongraph_ut.cpp
     pqtablet_ut.cpp
-    quota_tracker_ut.cpp
     sourceid_ut.cpp
     user_info_ut.cpp
     pqrb_describes_ut.cpp

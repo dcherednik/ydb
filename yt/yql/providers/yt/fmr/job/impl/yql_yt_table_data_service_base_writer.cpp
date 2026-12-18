@@ -26,9 +26,7 @@ TFmrTableDataServiceBaseWriter::TFmrTableDataServiceBaseWriter(
 }
 
 void TFmrTableDataServiceBaseWriter::DoWrite(const void* buf, size_t len) {
-    Cerr << "DoWrite: " << len << Endl;
     TableContent_.Append(static_cast<const char*>(buf), len);
-    Cerr << "DoWrite: table size = " << TableContent_.size() << Endl;
 }
 
 void TFmrTableDataServiceBaseWriter::NotifyRowEnd()  {
@@ -71,7 +69,7 @@ NThreading::TFuture<void> TFmrTableDataServiceBaseWriter::PutYsonByColumnGroups(
         State_->CurInflightChunks += splittedYsonByColumnGroups.size(); // Adding number of keys which we want to put to TableDataService to inflight
     }
 
-    TVector<NThreading::TFuture<void>> result;
+    TVector<NThreading::TFuture<bool>> result;
     result.reserve(splittedYsonByColumnGroups.size());
     for (auto& [groupName, columnGroupYsonContent]: splittedYsonByColumnGroups) {
         auto tableDataServiceGroup = GetTableDataServiceGroup(TableId_, PartId_);

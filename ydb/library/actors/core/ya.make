@@ -16,6 +16,9 @@ ENDIF()
 SRCS(
     activity_guard.cpp
     actor_bootstrapped.cpp
+    actor_class_id.h
+    actor_class_stats.cpp
+    actor_class_stats.h
     actor_coroutine.cpp
     actor_coroutine.h
     actor.cpp
@@ -105,6 +108,7 @@ PEERDIR(
     ydb/library/actors/actor_type
     ydb/library/actors/interconnect/rdma
     ydb/library/actors/core/harmonizer
+    ydb/library/actors/core/workstealing
     ydb/library/actors/memory_log
     ydb/library/actors/prof
     ydb/library/actors/protos
@@ -131,6 +135,7 @@ END()
 RECURSE(
     harmonizer
     manual_test
+    workstealing
 )
 
 RECURSE_FOR_TESTS(

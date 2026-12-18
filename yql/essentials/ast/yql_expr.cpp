@@ -140,7 +140,7 @@ struct TContext {
     TString File;
     ui16 SyntaxVersion = 0;
 
-    TContext(TExprContext& expr)
+    explicit TContext(TExprContext& expr)
         : Expr(expr)
     {
     }
@@ -1100,7 +1100,10 @@ TExprNode::TPtr CompileBind(const TAstNode& node, TContext& ctx) {
 
         return ctx.Expr.DeepCopy(*ex->second, exportsPtr->ExprCtx(), ctx.DeepClones, true, false);
     } else {
-        const auto stub = ctx.Expr.NewAtom(node.GetPosition(), "stub");
+        /* clang-format off */
+        const auto stub = ctx.Expr.NewCallable(node.GetPosition(), "InstanceOf",
+            {ctx.Expr.NewCallable(node.GetPosition(), "UniversalType", {})});
+        /* clang-format on */
         ctx.Frames.back().Bindings[name->GetContent()] = {stub};
         ctx.Cohesion.Imports[stub.Get()] = std::make_pair(import, TString(aliasValue));
         return stub;
@@ -1709,7 +1712,7 @@ template <typename K, typename V>
 using TUnorderedMapIAllocator = std::unordered_map<K, V, std::hash<K>, std::equal_to<K>, TStdIAllocator<std::pair<const K, V>>>;
 
 struct TFrameContext {
-    TFrameContext(IAllocator* allocator)
+    explicit TFrameContext(IAllocator* allocator)
         : Nodes(std::less<size_t>(), allocator)
         , TopoSortedNodes(allocator)
         , Bindings(0, allocator)
@@ -3978,7 +3981,9 @@ TString SubstParameters(const TString& str, const TMaybe<NYT::TNode>& params, TS
 
         return res;
     } catch (yexception& e) {
-        throw yexception() << "Failed to substitute parameters into url: " << str << ", reason:" << e.what() << ", position: " << pos;
+        throw TErrorException(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR)
+            << "Failed to substitute parameters into url: '" << str
+            << "', reason: '" << e.what() << "', position: " << pos;
     }
 }
 

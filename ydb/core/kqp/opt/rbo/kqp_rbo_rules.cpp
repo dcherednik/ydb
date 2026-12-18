@@ -1,9 +1,12 @@
 #include "kqp_rbo_rules.h"
+#include "kqp_operator.h"
+#include "kqp_rbo_utils.h"
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/utils/log/log.h>
 #include <ydb/core/kqp/opt/physical/predicate_collector.h>
 #include <ydb/core/kqp/opt/physical/kqp_opt_phy_olap_filter.h>
+#include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
 
 #include <typeinfo>
 
@@ -13,103 +16,7 @@ namespace {
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
-TExprNode::TPtr ReplaceArg(TExprNode::TPtr input, TExprNode::TPtr arg, TExprContext &ctx) {
-    if (input->IsCallable("Member")) {
-        auto member = TCoMember(input);
-        // clang-format off
-        return Build<TCoMember>(ctx, input->Pos())
-            .Struct(arg)
-            .Name(member.Name())
-        .Done().Ptr();
-        // clang-format on
-    } else if (input->IsCallable()) {
-        TVector<TExprNode::TPtr> newChildren;
-        for (auto c : input->Children()) {
-            newChildren.push_back(ReplaceArg(c, arg, ctx));
-        }
-        // clang-format off
-        return ctx.Builder(input->Pos())
-            .Callable(input->Content())
-            .Add(std::move(newChildren))
-            .Seal()
-        .Build();
-        // clang-format on
-    } else if (input->IsList()) {
-        TVector<TExprNode::TPtr> newChildren;
-        for (auto c : input->Children()) {
-            newChildren.push_back(ReplaceArg(c, arg, ctx));
-        }
-        // clang-format off
-        return ctx.Builder(input->Pos())
-            .List()
-            .Add(std::move(newChildren))
-            .Seal()
-        .Build();
-        // clang-format on
-    } else {
-        return input;
-    }
-}
-
-TExprNode::TPtr FindMemberArg(TExprNode::TPtr input) {
-    if (input->IsCallable("Member")) {
-        auto member = TCoMember(input);
-        return member.Struct().Ptr();
-    } else if (input->IsCallable()) {
-        for (auto c : input->Children()) {
-            if (auto arg = FindMemberArg(c))
-                return arg;
-        }
-    } else if (input->IsList()) {
-        for (auto c : input->Children()) {
-            if (auto arg = FindMemberArg(c)) {
-                return arg;
-            }
-        }
-    }
-    return TExprNode::TPtr();
-}
-
-TExprNode::TPtr BuildFilterLambdaFromConjuncts(TPositionHandle pos, TVector<TFilterInfo> conjuncts, TExprContext &ctx, bool pgSyntax) {
-    auto arg = Build<TCoArgument>(ctx, pos).Name("lambda_arg").Done();
-    TExprNode::TPtr lambda;
-
-    if (conjuncts.size() == 1) {
-        auto filterInfo = conjuncts[0];
-        auto body = ReplaceArg(filterInfo.FilterBody, arg.Ptr(), ctx);
-        if (pgSyntax && !filterInfo.FromPg) {
-            body = ctx.Builder(body->Pos()).Callable("FromPg").Add(0, body).Seal().Build();
-        }
-
-        // clang-format off
-        return Build<TCoLambda>(ctx, pos)
-            .Args(arg)
-            .Body(body)
-        .Done().Ptr();
-        // clang-format on
-    } else {
-        TVector<TExprNode::TPtr> newConjuncts;
-
-        for (auto c : conjuncts) {
-            auto body = ReplaceArg(c.FilterBody, arg.Ptr(), ctx);
-            if (pgSyntax && !c.FromPg) {
-                body = ctx.Builder(body->Pos()).Callable("FromPg").Add(0, body).Seal().Build();
-            }
-            newConjuncts.push_back(ReplaceArg(body, arg.Ptr(), ctx));
-        }
-
-        // clang-format off
-        return Build<TCoLambda>(ctx, pos)
-            .Args(arg)
-            .Body<TCoAnd>()
-                .Add(newConjuncts)
-            .Build()
-        .Done().Ptr();
-        // clang-format on
-    }
-}
-
-THashSet<TString> CmpOperators{"=", "<", ">", "<=", ">="};
+const THashSet<TString> CmpOperators{"=", "<", ">", "<=", ">="};
 
 TExprNode::TPtr PruneCast(TExprNode::TPtr node) {
     if (node->IsCallable("ToPg") || node->IsCallable("PgCast")) {
@@ -136,12 +43,21 @@ TVector<TInfoUnit> GetHashableKeys(const std::shared_ptr<IOperator> &input) {
     return hashableKeys;
 }
 
-bool IsNullRejectingPredicate(const TFilterInfo &filter, TExprContext &ctx) {
-    Y_UNUSED(ctx);
+void UpdateNumOfConsumers(std::shared_ptr<IOperator> &input) {
+    auto &props = input->Props;
+    if (props.NumOfConsumers.has_value()) {
+        props.NumOfConsumers.value() += 1;
+    } else {
+        props.NumOfConsumers = 1;
+    }
+}
+
+
+bool IsNullRejectingPredicate(const TExpression &filter) {
 #ifdef DEBUG_PREDICATE
-    YQL_CLOG(TRACE, CoreDq) << "IsNullRejectingPredicate: " << NYql::KqpExprToPrettyString(TExprBase(filter.FilterBody), ctx);
+    YQL_CLOG(TRACE, CoreDq) << "IsNullRejectingPredicate: " << filter.ToString();
 #endif
-    auto predicate = filter.FilterBody;
+    auto predicate = filter.GetExpressionBody();
     if (predicate->IsCallable("PgResolvedOp") && CmpOperators.contains(TString(predicate->Child(0)->Content()))) {
         auto left = PruneCast(predicate->Child(2));
         auto right = PruneCast(predicate->Child(3));
@@ -149,6 +65,7 @@ bool IsNullRejectingPredicate(const TFilterInfo &filter, TExprContext &ctx) {
     }
     return false;
 }
+
 
 std::shared_ptr<TOpCBOTree> JoinCBOTrees(std::shared_ptr<TOpCBOTree> & left, std::shared_ptr<TOpCBOTree> & right, std::shared_ptr<TOpJoin> &join) {
     auto newJoin = std::make_shared<TOpJoin>(left->TreeRoot, right->TreeRoot, join->Pos, join->JoinKind, join->JoinKeys);
@@ -167,46 +84,22 @@ std::shared_ptr<TOpCBOTree> AddJoinToCBOTree(std::shared_ptr<TOpCBOTree> & cboTr
         join->SetLeftInput(cboTree->TreeRoot);
         treeNodes.insert(treeNodes.end(), cboTree->TreeNodes.begin(), cboTree->TreeNodes.end());
         treeNodes.push_back(join);
-    } 
+    }
     else {
         join->SetRightInput(cboTree->TreeRoot);
-        treeNodes.push_back(join);
         treeNodes.insert(treeNodes.end(), cboTree->TreeNodes.begin(), cboTree->TreeNodes.end());
+        treeNodes.push_back(join);
     }
 
     return std::make_shared<TOpCBOTree>(join, treeNodes, join->Pos);
 }
 
-void ExtractConjuncts(TExprNode::TPtr node, TVector<TExprNode::TPtr> & conjuncts) {
-    if (TCoAnd::Match(node.Get())) {
-        for (auto c : node->ChildrenList()) {
-            conjuncts.push_back(c);
-        }
-    }
-    else {
-        conjuncts.push_back(node);
-    }
-}
+std::shared_ptr<TOpFilter> FuseFilters(const std::shared_ptr<TOpFilter>& top, const std::shared_ptr<TOpFilter>& bottom, bool pgSyntax) {
+    TVector<TExpression> conjuncts = top->FilterExpr.SplitConjunct();
+    TVector<TExpression> bottomConjuncts = bottom->FilterExpr.SplitConjunct();
+    conjuncts.insert(conjuncts.begin(), bottomConjuncts.begin(), bottomConjuncts.end());
 
-std::shared_ptr<TOpFilter> FuseFilters(const std::shared_ptr<TOpFilter>& top, const std::shared_ptr<TOpFilter>& bottom, TExprContext &ctx) {
-    auto topLambda = TCoLambda(top->FilterLambda);
-    auto bottomLambda = TCoLambda(bottom->FilterLambda);
-    auto arg = Build<TCoArgument>(ctx, top->Pos).Name("lambda_arg").Done();
-
-    TVector<TExprNode::TPtr> newConjuncts;
-    ExtractConjuncts(ReplaceArg(topLambda.Body().Ptr(), arg.Ptr(), ctx), newConjuncts);
-    ExtractConjuncts(ReplaceArg(bottomLambda.Body().Ptr(), arg.Ptr(), ctx), newConjuncts);
-
-    // clang-format off
-    auto newLambda = Build<TCoLambda>(ctx, top->Pos)
-        .Args(arg)
-        .Body<TCoAnd>()
-            .Add(newConjuncts)
-        .Build()
-    .Done().Ptr();
-    // clang-format on
-
-    return make_shared<TOpFilter>(bottom->GetInput(), top->Pos, newLambda);
+    return make_shared<TOpFilter>(bottom->GetInput(), top->Pos, MakeConjunction(conjuncts, pgSyntax));
 }
 
 } // namespace
@@ -219,11 +112,10 @@ namespace NKqp {
 // Identity map that projects maybe a projection operator and can be removed if it doesn't do any extra
 // projections
 
-std::shared_ptr<IOperator> TRemoveIdenityMapRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
-
+std::shared_ptr<IOperator> TRemoveIdenityMapRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
-    
+
     if (input->Kind != EOperator::Map) {
         return input;
     }
@@ -238,12 +130,12 @@ std::shared_ptr<IOperator> TRemoveIdenityMapRule::SimpleMatchAndAppy(const std::
         return input;
     }
 
-    for (auto [toColumn, body] : map->MapElements) {
-        if (! std::holds_alternative<TInfoUnit>(body)) {
+    for (const auto& mapElement : map->MapElements) {
+        if (!mapElement.IsRename()) {
             return input;
         }
-        auto fromColumn = std::get<TInfoUnit>(body);
-        if (fromColumn != toColumn) {
+        auto fromColumn = mapElement.GetRename();
+        if (fromColumn != mapElement.GetElementName()) {
             return input;
         }
     }
@@ -251,137 +143,209 @@ std::shared_ptr<IOperator> TRemoveIdenityMapRule::SimpleMatchAndAppy(const std::
     return map->GetInput();
 }
 
+// Pull up correlated filter inside a subplan
+// We match the parent of the filter, currently we support only Map and Aggregate
+
+bool TPullUpCorrelatedFilterRule::MatchAndApply(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+    Y_UNUSED(ctx);
+    Y_UNUSED(props);
+
+    if (input->Kind != EOperator::Map && input->Kind != EOperator::Aggregate) {
+        return false;
+    }
+
+    auto unaryOp = CastOperator<IUnaryOperator>(input);
+
+    if (unaryOp->GetInput()->Kind != EOperator::Filter || !unaryOp->GetInput()->IsSingleConsumer()) {
+        return false;
+    }
+
+    auto filter = CastOperator<TOpFilter>(unaryOp->GetInput());
+
+    if (filter->GetInput()->Kind != EOperator::AddDependencies || !filter->GetInput()->IsSingleConsumer()) {
+        return false;
+    }
+
+    auto deps = CastOperator<TOpAddDependencies>(filter->GetInput());
+
+    auto conjuncts = filter->FilterExpr.SplitConjunct();
+    TVector<TExpression> joinConditions;
+    TVector<TExpression> otherFilters;
+    for (auto const & conj : conjuncts) {
+        if (conj.MaybeJoinCondition()) {
+            joinConditions.push_back(conj);
+        } else {
+            otherFilters.push_back(conj);
+        }
+    }
+    
+    if (joinConditions.empty()) {
+        return false;
+    }
+
+    // Select a subset of join conditions that cover all dependencies
+    TVector<TExpression> dependentSubset;
+    TVector<TExpression> remainderSubset;
+    THashSet<TInfoUnit, TInfoUnit::THashFunction> correlated;
+
+    for (const auto & jc : joinConditions) {
+        TJoinCondition cond(jc);
+        if (std::find(deps->Dependencies.begin(), deps->Dependencies.end(), cond.GetLeftIU()) != deps->Dependencies.end()) {
+            dependentSubset.push_back(jc);
+            correlated.insert(cond.GetRightIU());
+        }
+        else if (std::find(deps->Dependencies.begin(), deps->Dependencies.end(), cond.GetRightIU()) != deps->Dependencies.end()) {
+            dependentSubset.push_back(jc);
+            correlated.insert(cond.GetLeftIU());
+        } else {
+            remainderSubset.push_back(jc);
+        }
+    }
+
+    // Make sure all dependencies are covered in this filter
+    // FIXME: This is a current limitation
+    if (correlated.size() != deps->Dependencies.size()) {
+        return false;
+    }
+
+    // Split the predicate into a remaining and new part with only dependent conditions
+    std::shared_ptr<IOperator> remainingFilter = deps->GetInput();
+    if (!otherFilters.empty() || !remainderSubset.empty()) {
+        auto newConjuncts = otherFilters;
+        newConjuncts.insert(newConjuncts.end(), remainderSubset.begin(), remainderSubset.end());
+        auto expr = MakeConjunction(newConjuncts, props.PgSyntax);
+        remainingFilter = std::make_shared<TOpFilter>(deps->GetInput(), remainingFilter->Pos, expr);
+    }
+
+    auto newExpr = MakeConjunction(dependentSubset, props.PgSyntax);
+
+    if (input->Kind == EOperator::Map) {
+        auto map = CastOperator<TOpMap>(input);
+
+        // Stop if we compute something from one of the dependent columns, except for Just
+        for (const auto & mapEl : map->MapElements) {
+            for (const auto & iu : mapEl.GetExpression().GetInputIUs(false, true)) {
+                if (correlated.contains(iu)) {
+                    if (!mapEl.IsRename() && !mapEl.GetExpression().IsSingleCallable({"Just"})) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        TVector<TInfoUnit> addToMap;
+
+        // Add all dependend columns to projecting map output
+        auto mapOutput = map->GetOutputIUs();
+        for (const auto & iu : correlated) {
+            if (std::find(mapOutput.begin(), mapOutput.end(), iu) == mapOutput.end()) {
+                addToMap.push_back(iu);
+            }
+        }
+
+        // First we add needed columns to the map, if its a projection map
+        if (!addToMap.empty() && map->Project) {
+            for (const auto & add : addToMap) {
+                map->MapElements.push_back(TMapElement(add, add, map->Pos, &ctx.ExprCtx, &props));
+            }
+        }
+
+        filter->FilterExpr = newExpr;
+        map->SetInput(remainingFilter);
+        deps->SetInput(map);
+        input = filter;
+
+        return true;
+
+    } else if (input->Kind == EOperator::Aggregate) {
+        auto aggregate = CastOperator<TOpAggregate>(input);
+
+        // Add all missing dependent columns to the group by list
+        for (const auto & corr : correlated) {
+            if (std::find(aggregate->KeyColumns.begin(), aggregate->KeyColumns.end(), corr) == aggregate->KeyColumns.end()) {
+                aggregate->KeyColumns.push_back(corr);
+            }
+        }
+
+        filter->FilterExpr = newExpr;
+        aggregate->SetInput(remainingFilter);
+        deps->SetInput(aggregate);
+        input = filter;
+
+        return true;
+    } else {
+        return false;
+    }
+
+}
+
 // Currently we only extract simple expressions where there is only one variable on either side
 
-bool TExtractJoinExpressionsRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+bool TExtractJoinExpressionsRule::MatchAndApply(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+    Y_UNUSED(props);
 
     if (input->Kind != EOperator::Filter) {
         return false;
     }
 
     auto filter = CastOperator<TOpFilter>(input);
-    auto conjInfo = filter->GetConjunctInfo(props);
+    auto conjuncts = filter->FilterExpr.SplitConjunct();
 
-    TVector<std::pair<int, TExprNode::TPtr>> matchedConjuncts;
+    TVector<TExpression> newConjuncts;
+    TVector<TMapElement> mapElements;
 
-    YQL_CLOG(TRACE, CoreDq) << "Testing expr extraction";
-
-    for (size_t idx = 0; idx < conjInfo.Filters.size(); idx++) {
-        auto f = conjInfo.Filters[idx];
-        YQL_CLOG(TRACE, CoreDq) << "IUs in filter " << f.FilterIUs.size();
-
-        if (f.FilterIUs.size() == 2) {
-            auto predicate = f.FilterBody;
-
-            if (predicate->IsCallable("FromPg")) {
-                predicate = predicate->Child(0);
-            }
-
-            TExprNode::TPtr leftSide;
-            TExprNode::TPtr rightSide;
-
-            if (TestAndExtractEqualityPredicate(predicate, leftSide, rightSide)) {
-
-                if (leftSide->IsCallable("Member") && rightSide->IsCallable("Member")) {
-                    continue;
+    for (auto & c : conjuncts) {
+        if (c.MaybeJoinCondition(false)) {
+            newConjuncts.push_back(c);
+        }
+        else if (c.MaybeJoinCondition(true)) {
+            TJoinCondition cond(c);
+            TVector<std::pair<TInfoUnit, TExprNode::TPtr>> renameMap;
+            TNodeOnNodeOwnedMap replaceMap;
+            if (cond.ExtractExpressions(replaceMap, renameMap)) {
+                for (auto const & [iu, expr] : renameMap) {
+                    mapElements.emplace_back(iu, TExpression(expr, &ctx.ExprCtx, &props));
                 }
-
-                TVector<TInfoUnit> leftIUs;
-                TVector<TInfoUnit> rightIUs;
-                GetAllMembers(leftSide, leftIUs, props);
-                GetAllMembers(rightSide, rightIUs, props);
-
-                if (leftIUs.size() == 1 && rightIUs.size() == 1) {
-                    matchedConjuncts.push_back(std::make_pair(idx, f.FilterBody));
-                }
+                newConjuncts.push_back(c.ApplyReplaceMap(replaceMap, ctx));
+            } else {
+                newConjuncts.push_back(c);
             }
+        } else {
+            newConjuncts.push_back(c);
         }
     }
 
-    if (matchedConjuncts.size()) {
-        TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> mapElements;
-        TNodeOnNodeOwnedMap replaceMap;
-
-        for (auto [idx, conj] : matchedConjuncts) {
-            if (conj->IsCallable("FromPg")) {
-                conj = conj->Child(0);
-            }
-
-            auto leftSide = conj->Child(2);
-            auto rightSide = conj->Child(3);
-
-            auto memberArg = FindMemberArg(leftSide);
-
-            if (!leftSide->IsCallable("Member")) {
-                TString newName = "_rbo_arg_" + std::to_string(props.InternalVarIdx++);
-                auto lambda_arg = Build<TCoArgument>(ctx.ExprCtx, leftSide->Pos()).Name("arg").Done().Ptr();
-
-                // clang-format off
-                auto mapLambda = Build<TCoLambda>(ctx.ExprCtx, leftSide->Pos())
-                    .Args({lambda_arg})
-                    .Body(ReplaceArg(leftSide, lambda_arg, ctx.ExprCtx))
-                    .Done().Ptr();
-                // clang-format on
-
-                mapElements.push_back(std::make_pair(TInfoUnit(newName), mapLambda));
-
-                // clang-format off
-                auto newLeftSide = Build<TCoMember>(ctx.ExprCtx, leftSide->Pos())
-                    .Struct(memberArg)
-                    .Name().Value(newName).Build()
-                    .Done().Ptr();
-                // clang-format on
-
-                replaceMap[leftSide] = newLeftSide;
-            }
-
-            if (!rightSide->IsCallable("Member")) {
-                TString newName = "_rbo_arg_" + std::to_string(props.InternalVarIdx++);
-                auto lambda_arg = Build<TCoArgument>(ctx.ExprCtx, rightSide->Pos()).Name("arg").Done().Ptr();
-
-                // clang-format off
-                auto mapLambda = Build<TCoLambda>(ctx.ExprCtx, rightSide->Pos())
-                    .Args({lambda_arg})
-                    .Body(ReplaceArg(rightSide, lambda_arg, ctx.ExprCtx))
-                    .Done().Ptr();
-                // clang-format on
-
-                mapElements.push_back(std::make_pair(TInfoUnit(newName), mapLambda));
-
-                // clang-format off
-                auto newRightSide = Build<TCoMember>(ctx.ExprCtx, leftSide->Pos())
-                    .Struct(memberArg)
-                    .Name().Value(newName).Build()
-                    .Done().Ptr();
-                // clang-format on
-
-                replaceMap[rightSide] = newRightSide;
-            }
-        }
-
-        TOptimizeExprSettings settings(&ctx.TypeCtx);
-        TExprNode::TPtr newFilterLambda;
-        RemapExpr(filter->FilterLambda, newFilterLambda, replaceMap, ctx.ExprCtx, settings);
-        filter->FilterLambda = newFilterLambda;
-
-        auto newMap = std::make_shared<TOpMap>(filter->GetInput(), input->Pos, mapElements, false);
-        filter->SetInput(newMap);
-        return true;
+    if (mapElements.empty()) {
+        return false;
     }
 
-    return false;
+    filter->FilterExpr = MakeConjunction(newConjuncts, props.PgSyntax);
+    auto newMap = std::make_shared<TOpMap>(filter->GetInput(), input->Pos, mapElements, false);
+    filter->SetInput(newMap);
+    return true;
 }
 
-// Rewrite a single scalar subplan into a cross-join
+// Rewrite a single scalar subplan into a cross-join for uncorrelated queries
+// or into a left join for correlated (assuming at most one tuple in the output of each subquery)
+// FIXME: Need to do correct general case decorellation in the future
 
-bool TInlineScalarSubplanRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
-    auto scalarIUs = input->GetScalarSubplanIUs(props);
+bool TInlineScalarSubplanRule::MatchAndApply(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+    auto subplanIUs = input->GetSubplanIUs(props);
+    TVector<TInfoUnit> scalarIUs;
+    for (const auto& iu : subplanIUs) {
+        auto subplanEntry = props.Subplans.PlanMap.at(iu);
+        if (subplanEntry.Type == ESubplanType::EXPR) {
+            scalarIUs.push_back(iu);
+            break;
+        }
+    }
+
     if (scalarIUs.empty()) {
         return false;
     }
 
     auto scalarIU = scalarIUs[0];
-    auto subplan = props.ScalarSubplans.PlanMap.at(scalarIU);
+    auto subplan = props.Subplans.PlanMap.at(scalarIU).Plan;
     auto subplanResIU = subplan->GetOutputIUs()[0];
     auto subplanResType = subplan->GetIUType(subplanResIU);
 
@@ -390,45 +354,227 @@ bool TInlineScalarSubplanRule::MatchAndAppy(std::shared_ptr<IOperator> &input, T
 
     auto child = unaryOp->GetInput();
 
-    auto emptySource = std::make_shared<TOpEmptySource>(subplan->Pos);
+    // Check whether this is a correlated subplan with filter pushed up
+    // FIXME: if the filter got stuck we will crash later in the optimizer
+    if (subplan->Kind == EOperator::Filter && CastOperator<TOpFilter>(subplan)->GetInput()->Kind == EOperator::AddDependencies) {
+        auto filter = CastOperator<TOpFilter>(subplan);
+        auto addDeps = CastOperator<TOpAddDependencies>(filter->GetInput());
+        auto uncorrSubplan = addDeps->GetInput();
 
-    // FIXME: This works only for postgres types, because they are null-compatible
-    // For YQL types we will need to handle optionality
-    auto nullExpr = ctx.ExprCtx.NewCallable(subplan->Pos, "Nothing", {ExpandType(subplan->Pos, *subplanResType, ctx.ExprCtx)});
+        TVector<std::pair<TInfoUnit, TInfoUnit>> joinKeys;
 
-    // clang-format off
-    auto mapLambda = Build<TCoLambda>(ctx.ExprCtx, subplan->Pos)
-                    .Args({"arg"})
-                    .Body(nullExpr)
-                    .Done().Ptr();
-    // clang-format on
+        TVector<TMapElement> mappings;
+        mappings.push_back(TMapElement(subplanResIU, subplanResIU, filter->Pos, &ctx.ExprCtx, &props));
 
-    TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> mapElements = {std::make_pair(scalarIU, mapLambda)};
-    auto map = std::make_shared<TOpMap>(emptySource, subplan->Pos, mapElements, true);
+        auto leftIUs = child->GetOutputIUs();
+        bool conflictsWithLeft = false;
 
-    TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> renameElements = {std::make_pair(scalarIU, subplanResIU)};
-    auto rename = std::make_shared<TOpMap>(subplan, subplan->Pos, renameElements, true);
-    rename->Props.EnsureAtMostOne = true;
+        auto conjuncts = filter->FilterExpr.SplitConjunct();
 
-    auto unionAll = std::make_shared<TOpUnionAll>(rename, map, subplan->Pos, true);
+        for (const auto & conj : conjuncts) {
+            if (!conj.MaybeJoinCondition()) {
+                continue;
+            }
 
-    auto limitExpr = ctx.ExprCtx.NewCallable(subplan->Pos, "Uint64", {ctx.ExprCtx.NewAtom(subplan->Pos, "1")});
-    auto limit = std::make_shared<TOpLimit>(unionAll, subplan->Pos, limitExpr);
+            TJoinCondition jc(conj);
+            TInfoUnit leftKey = jc.GetLeftIU();
+            TInfoUnit rightKey = jc.GetRightIU();
 
-    TVector<std::pair<TInfoUnit,TInfoUnit>> joinKeys;
-    auto cross = std::make_shared<TOpJoin>(child, limit, subplan->Pos, "Cross", joinKeys);
-    unaryOp->SetInput(cross);
+            if (std::find(addDeps->Dependencies.begin(), addDeps->Dependencies.end(), rightKey) != addDeps->Dependencies.end()) {
+                std::swap(leftKey, rightKey);
+            } else if (std::find(addDeps->Dependencies.begin(), addDeps->Dependencies.end(), leftKey) == addDeps->Dependencies.end()) {
+                Y_ENSURE(false, "Correlated filter missing join condition");
+            }
 
-    props.ScalarSubplans.Remove(scalarIU);
+            if (std::find(leftIUs.begin(), leftIUs.end(), rightKey) != leftIUs.end()) {
+                auto newKey = TInfoUnit("_rbo_arg_" + std::to_string(props.InternalVarIdx++), false);
+                mappings.push_back(TMapElement(newKey, rightKey, filter->Pos, &ctx.ExprCtx, &props));
+                rightKey = newKey;
+                conflictsWithLeft = true;
+            } else {
+                mappings.push_back(TMapElement(rightKey, rightKey, filter->Pos, &ctx.ExprCtx, &props));
+            }
+
+            joinKeys.push_back(std::make_pair(leftKey, rightKey));
+        }
+
+        if (conflictsWithLeft) {
+            uncorrSubplan = std::make_shared<TOpMap>(uncorrSubplan, uncorrSubplan->Pos, mappings, true);
+        }
+
+        auto leftJoin = std::make_shared<TOpJoin>(child, uncorrSubplan, subplan->Pos, "Left", joinKeys);
+
+        TVector<TMapElement> renameElements;
+        renameElements.emplace_back(scalarIU, subplanResIU, subplan->Pos, &ctx.ExprCtx, &props);
+        auto rename = std::make_shared<TOpMap>(leftJoin, subplan->Pos, renameElements, false);
+        unaryOp->SetInput(rename);
+    }
+
+    // Otherwise we assume an uncorrelated supbplan
+    // Here we don't assume at most one tuple from the subplan
+    else {
+        auto emptySource = std::make_shared<TOpEmptySource>(subplan->Pos);
+
+        TVector<TMapElement> mapElements;
+
+        // FIXME: This works only for postgres types, because they are null-compatible
+        // For YQL types we will need to handle optionality
+        mapElements.emplace_back(scalarIU, MakeNothing(subplan->Pos, subplanResType, &ctx.ExprCtx));
+        auto map = std::make_shared<TOpMap>(emptySource, subplan->Pos, mapElements, true);
+
+        TVector<TMapElement> renameElements;
+        renameElements.emplace_back(scalarIU, subplanResIU, subplan->Pos, &ctx.ExprCtx, &props);
+        auto rename = std::make_shared<TOpMap>(subplan, subplan->Pos, renameElements, true);
+        rename->Props.EnsureAtMostOne = true;
+
+        auto unionAll = std::make_shared<TOpUnionAll>(rename, map, subplan->Pos, true);
+
+        auto limit = std::make_shared<TOpLimit>(unionAll, subplan->Pos, MakeConstant("Uint64", "1", subplan->Pos, &ctx.ExprCtx));
+    
+        TVector<std::pair<TInfoUnit, TInfoUnit>> joinKeys;
+        auto cross = std::make_shared<TOpJoin>(child, limit, subplan->Pos, "Cross", joinKeys);
+        unaryOp->SetInput(cross);
+    }
+
+    props.Subplans.Remove(scalarIU);
 
     return true;
+}
+
+std::shared_ptr<IOperator> TInlineSimpleInExistsSubplanRule::SimpleMatchAndApply(const std::shared_ptr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
+    if (input->Kind != EOperator::Filter || props.PgSyntax) {
+        return input;
+    }
+
+    // Check that the filter lambda is a conjunction of one or more elements
+    auto filter = CastOperator<TOpFilter>(input);
+    auto lambdaBody = filter->FilterExpr.Node->ChildPtr(1);
+
+    if (!TCoAnd::Match(lambdaBody.Get()) && !TCoNot::Match(lambdaBody.Get()) && !TCoMember::Match(lambdaBody.Get())) {
+        return input;
+    }
+
+    // Decompose the conjunction into individual conjuncts
+    auto conjuncts = filter->FilterExpr.SplitConjunct();
+
+    // Find the first conjunct that is a simple in or exists subplan
+    bool negated = false;
+    TInfoUnit iu;
+    TSubplanEntry subplanEntry;
+    size_t conjunctIdx;
+
+    for (conjunctIdx = 0; conjunctIdx < conjuncts.size(); conjunctIdx++) {
+        auto maybeSubplan = conjuncts[conjunctIdx].GetExpressionBody();
+
+        if (TCoNot::Match(maybeSubplan.Get())) {
+            maybeSubplan = maybeSubplan->ChildPtr(0);
+            negated = true;
+        }
+        if (TCoMember::Match(maybeSubplan.Get())) {
+            auto name = TString(maybeSubplan->ChildPtr(1)->Content());
+            iu = TInfoUnit(name);
+            if (props.Subplans.PlanMap.contains(iu)) {
+                subplanEntry = props.Subplans.PlanMap.at(iu);
+                if (subplanEntry.Type == ESubplanType::IN_SUBPLAN || subplanEntry.Type == ESubplanType::EXISTS) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (conjunctIdx == conjuncts.size()) {
+        return input;
+    }
+
+    std::shared_ptr<IOperator> join;
+    TVector<std::pair<TInfoUnit, TInfoUnit>> extraJoinKeys;
+    std::shared_ptr<IOperator> uncorrSubplan = subplanEntry.Plan;
+
+    if (subplanEntry.Plan->Kind == EOperator::Filter && CastOperator<TOpFilter>(subplanEntry.Plan)->GetInput()->Kind == EOperator::AddDependencies) {
+        auto subplanFilter = CastOperator<TOpFilter>(subplanEntry.Plan);
+        auto addDeps = CastOperator<TOpAddDependencies>(subplanFilter->GetInput());
+        uncorrSubplan = addDeps->GetInput();
+        auto subplanConjuncts = subplanFilter->FilterExpr.SplitConjunct();
+
+        for (const auto & conj : subplanConjuncts) {
+            if (!conj.MaybeJoinCondition()) {
+                Y_ENSURE(false, "Expected a filter with only join conditions");
+            }
+
+            auto jc = TJoinCondition(conj);
+
+            if (std::find(addDeps->Dependencies.begin(), addDeps->Dependencies.end(), jc.GetLeftIU()) != addDeps->Dependencies.end()) {
+                extraJoinKeys.push_back(std::make_pair(jc.GetLeftIU(), jc.GetRightIU()));
+            } else if (std::find(addDeps->Dependencies.begin(), addDeps->Dependencies.end(), jc.GetRightIU()) != addDeps->Dependencies.end()) {
+                extraJoinKeys.push_back(std::make_pair(jc.GetRightIU(), jc.GetLeftIU()));
+            } else {
+                Y_ENSURE(false, "Correlated filter missing join condition");
+            }   
+        }
+    }
+
+    // We build a semi-join or a left-only join when processing IN subplan
+    if (subplanEntry.Type == ESubplanType::IN_SUBPLAN || !extraJoinKeys.empty()) {
+        auto leftJoinInput = filter->GetInput();
+        auto joinKind = negated ? "LeftOnly" : "LeftSemi";
+
+        TVector<std::pair<TInfoUnit, TInfoUnit>> joinKeys;
+
+        auto planIUs = uncorrSubplan->GetOutputIUs();
+
+        for (size_t i = 0; i < subplanEntry.Tuple.size(); i++) {
+            joinKeys.push_back(std::make_pair(subplanEntry.Tuple[i], planIUs[i]));
+        }
+
+        joinKeys.insert(joinKeys.begin(), extraJoinKeys.begin(), extraJoinKeys.end());
+
+        join = std::make_shared<TOpJoin>(leftJoinInput, uncorrSubplan, input->Pos, joinKind, joinKeys);
+        conjuncts.erase(conjuncts.begin() + conjunctIdx);
+    }
+    // EXISTS and NOT EXISTS
+    else {
+        auto limit = std::make_shared<TOpLimit>(uncorrSubplan, filter->Pos, MakeConstant("Uint64", "1", filter->Pos, &ctx.ExprCtx));
+
+        auto countResult = TInfoUnit("_rbo_arg_" + std::to_string(props.InternalVarIdx++), true);
+        TVector<TMapElement> countMapElements;
+        auto zero = MakeConstant("Uint64", "0", filter->Pos, &ctx.ExprCtx);
+        countMapElements.emplace_back(countResult, zero);
+        auto countMap = std::make_shared<TOpMap>(limit, filter->Pos, countMapElements, true);
+
+        TOpAggregationTraits aggFunction(countResult, "count", countResult);
+        TVector<TOpAggregationTraits> aggs = {aggFunction};
+        TVector<TInfoUnit> keyColumns;
+
+        auto agg = std::make_shared<TOpAggregate>(countMap, aggs, keyColumns, EAggregationPhase::Final, false, filter->Pos);
+        const TString compareCallable = negated ? "==" : "!=";
+
+        auto comparePredicate = MakeBinaryPredicate(compareCallable, MakeColumnAccess(countResult, filter->Pos, &ctx.ExprCtx, &props), zero);
+        TVector<TMapElement> mapElements;
+        auto compareResult = TInfoUnit("_rbo_arg_" + std::to_string(props.InternalVarIdx++), true);
+        mapElements.emplace_back(compareResult, comparePredicate);
+        auto map = std::make_shared<TOpMap>(agg, filter->Pos, mapElements, true);
+
+        TVector<std::pair<TInfoUnit, TInfoUnit>> joinKeys;
+        join = std::make_shared<TOpJoin>(filter->GetInput(), map, filter->Pos, "Cross", joinKeys);
+
+        conjuncts[conjunctIdx] = MakeColumnAccess(compareResult, filter->Pos, &ctx.ExprCtx, &props);
+    }
+
+    props.Subplans.Remove(iu);
+    // If there was a single conjunct, we can get rid of the filter completely
+    if (conjuncts.empty()) {
+        return join;
+    }
+
+    // Otherwise, we need to pack the remaining conjuncts back into the filter
+    return std::make_shared<TOpFilter>(join, filter->Pos, MakeConjunction(conjuncts, props.PgSyntax));
 }
 
 // We push the map operator only below join right now
 // We only push a non-projecting map operator, and there are some limitations to where we can push:
 //  - we cannot push the right side of left join for example or left side of right join
 
-std::shared_ptr<IOperator> TPushMapRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TPushMapRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
 
@@ -441,37 +587,28 @@ std::shared_ptr<IOperator> TPushMapRule::SimpleMatchAndAppy(const std::shared_pt
         return input;
     }
 
-    // Don't handle renames at this point, just expressions that acutally compute something
-    for (auto &[var, body] : map->MapElements) {
-        if (!std::holds_alternative<TExprNode::TPtr>(body)) {
-            return input;
-        }
-    }
-
     if (map->GetInput()->Kind != EOperator::Join) {
         return input;
     }
 
     auto join = CastOperator<TOpJoin>(map->GetInput());
-    bool canPushRight = join->JoinKind != "Left" && join->JoinKind != "LeftOnly";
-    bool canPushLeft = join->JoinKind != "Right" && join->JoinKind != "RightOnly";
+    bool canPushRight = join->JoinKind != "Left" && join->JoinKind != "LeftOnly" && join->JoinKind != "LeftSemi";
+    bool canPushLeft = join->JoinKind != "Right" && join->JoinKind != "RightOnly" && join->JoinKind != "RightSemi";
 
     // Make sure the join and its inputs are single consumer
+    // FIXME: join inputs don't have to be single consumer, but this used to break due to mutliple consumer problem
     if (!join->IsSingleConsumer() || !join->GetLeftInput()->IsSingleConsumer() || !join->GetRightInput()->IsSingleConsumer()) {
         return input;
     }
 
-    TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> leftMapElements;
-    TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> rightMapElements;
-    TVector<std::pair<TInfoUnit, std::variant<TInfoUnit, TExprNode::TPtr>>> topMapElements;
-
+    TVector<TMapElement> leftMapElements;
+    TVector<TMapElement> rightMapElements;
+    TVector<TMapElement> topMapElements;
     TVector<int> removeElements;
 
     for (size_t i = 0; i < map->MapElements.size(); i++) {
-        auto mapElement = map->MapElements[i];
-
-        TVector<TInfoUnit> mapElIUs;
-        GetAllMembers(std::get<TExprNode::TPtr>(mapElement.second), mapElIUs, props);
+        const auto & mapElement = map->MapElements[i];
+        auto mapElIUs = mapElement.GetExpression().GetInputIUs(false, true);
 
         if (!IUSetDiff(mapElIUs, join->GetLeftInput()->GetOutputIUs()).size() && canPushLeft) {
             leftMapElements.push_back(mapElement);
@@ -506,7 +643,7 @@ std::shared_ptr<IOperator> TPushMapRule::SimpleMatchAndAppy(const std::shared_pt
     return output;
 }
 
-std::shared_ptr<IOperator> TPushLimitIntoSortRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TPushLimitIntoSortRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
 
@@ -528,9 +665,63 @@ std::shared_ptr<IOperator> TPushLimitIntoSortRule::SimpleMatchAndAppy(const std:
     return sort;
 }
 
-// FIXME: We currently support pushing filter into Inner, Cross and Left Join
-std::shared_ptr<IOperator> TPushFilterRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TPushFilterUnderMapRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
 
+    Y_UNUSED(ctx);
+    Y_UNUSED(props);
+
+    if (input->Kind != EOperator::Filter) {
+        return input;
+    }
+
+    auto filter = CastOperator<TOpFilter>(input);
+    if (filter->GetInput()->Kind != EOperator::Map) {
+        return input;
+    }
+
+    auto map = CastOperator<TOpMap>(filter->GetInput());
+
+    if (map->Project) {
+        return input;
+    }
+
+    auto conjuncts = filter->FilterExpr.SplitConjunct();
+    TVector<TExpression> pushedFilters;
+    TVector<TExpression> remainingFilters;
+
+    TVector<TInfoUnit> newMapColumns;
+    for (const auto & mapEl : map->MapElements) {
+        newMapColumns.push_back(mapEl.GetElementName());
+    }
+
+    for (const auto & c : conjuncts) {
+        if (IUSetIntersect(c.GetInputIUs(false,true), newMapColumns).empty()){
+            pushedFilters.push_back(c);
+        } else {
+            remainingFilters.push_back(c);
+        }
+    }
+
+    if (pushedFilters.empty()) {
+        return input;
+    }
+
+    filter->SetInput(map->GetInput());
+    filter->FilterExpr = MakeConjunction(pushedFilters, props.PgSyntax);
+    map->SetInput(filter);
+
+    if (remainingFilters.size()) {
+        auto pushedFilterExpr = MakeConjunction(remainingFilters, props.PgSyntax);
+        return std::make_shared<TOpFilter>(map, map->Pos, pushedFilterExpr);
+    } else {
+        return map;
+    }
+}
+
+// FIXME: We currently support pushing filter into Inner, Cross and Left Join
+std::shared_ptr<IOperator> TPushFilterIntoJoinRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+
+    Y_UNUSED(ctx);
     Y_UNUSED(props);
 
     if (input->Kind != EOperator::Filter) {
@@ -546,7 +737,8 @@ std::shared_ptr<IOperator> TPushFilterRule::SimpleMatchAndAppy(const std::shared
     auto join = CastOperator<TOpJoin>(filter->GetInput());
 
     // Make sure the join and its inputs are single consumer
-    if (!join->IsSingleConsumer() || !join->GetLeftInput()->IsSingleConsumer() || !join->GetRightInput()->IsSingleConsumer()) {
+    if (!join->IsSingleConsumer()) {
+        YQL_CLOG(TRACE, CoreDq) << "Multiple consumers in push filter rule";
         return input;
     }
 
@@ -556,46 +748,41 @@ std::shared_ptr<IOperator> TPushFilterRule::SimpleMatchAndAppy(const std::shared
     }
 
     auto output = input;
-
     auto leftIUs = join->GetLeftInput()->GetOutputIUs();
     auto rightIUs = join->GetRightInput()->GetOutputIUs();
 
     // Break the filter into join conditions and other conjuncts
     // Join conditions can be pushed into the join operator and conjucts can either be pushed
     // or left on top of the join
-
-    auto conjunctInfo = filter->GetConjunctInfo(props);
+    auto conjuncts = filter->FilterExpr.SplitConjunct();
 
     // Check if we need a top level filter
-    TVector<TFilterInfo> topLevelPreds;
-    TVector<TFilterInfo> pushLeft;
-    TVector<TFilterInfo> pushRight;
+    TVector<TExpression> topLevelPreds;
+    TVector<TExpression> pushLeft;
+    TVector<TExpression> pushRight;
     TVector<std::pair<TInfoUnit, TInfoUnit>> joinConditions;
 
-    for (auto f : conjunctInfo.Filters) {
-        if (!IUSetDiff(f.FilterIUs, leftIUs).size()) {
-            pushLeft.push_back(f);
-        } else if (!IUSetDiff(f.FilterIUs, rightIUs).size()) {
-            pushRight.push_back(f);
-        } else {
-            topLevelPreds.push_back(f);
-        }
-    }
+    for (const auto& conj : conjuncts) {
+        if (conj.MaybeJoinCondition()) {
+            TJoinCondition cond(conj);
 
-    for (auto c : conjunctInfo.JoinConditions) {
-        if (!IUSetDiff({c.LeftIU}, leftIUs).size() && !IUSetDiff({c.RightIU}, rightIUs).size()) {
-            joinConditions.push_back(std::make_pair(c.LeftIU, c.RightIU));
-        } else if (!IUSetDiff({c.LeftIU}, rightIUs).size() && !IUSetDiff({c.RightIU}, leftIUs).size()) {
-            joinConditions.push_back(std::make_pair(c.RightIU, c.LeftIU));
-        } else {
-            TVector<TInfoUnit> vars = {c.LeftIU};
-            vars.push_back(c.RightIU);
-            if (!IUSetDiff(vars, leftIUs).size()) {
-                pushLeft.push_back(TFilterInfo(c.ConjunctExpr, vars));
-            } else {
-                pushRight.push_back(TFilterInfo(c.ConjunctExpr, vars));
+            if (IUSetDiff({cond.GetLeftIU()}, leftIUs).empty() && IUSetDiff({cond.GetRightIU()}, rightIUs).empty()) {
+                joinConditions.push_back(std::make_pair(cond.GetLeftIU(), cond.GetRightIU()));
+                continue;
+            } else if (IUSetDiff({cond.GetLeftIU()}, rightIUs).empty() && IUSetDiff({cond.GetRightIU()}, leftIUs).empty()) {
+                joinConditions.push_back(std::make_pair(cond.GetRightIU(), cond.GetLeftIU()));
+                continue;
             }
         }
+
+        if (IUSetDiff(conj.GetInputIUs(true, true), leftIUs).empty()) {
+            pushLeft.push_back(conj);
+        } else if (IUSetDiff(conj.GetInputIUs(true, true), rightIUs).empty()) {
+            pushRight.push_back(conj);
+        } else {
+            topLevelPreds.push_back(conj);
+        }
+    
     }
 
     if (!pushLeft.size() && !pushRight.size() && !joinConditions.size()) {
@@ -603,53 +790,122 @@ std::shared_ptr<IOperator> TPushFilterRule::SimpleMatchAndAppy(const std::shared
         return input;
     }
 
+    if (!joinConditions.empty()) {
+        join->JoinKind = "Inner";
+    }
+
     join->JoinKeys.insert(join->JoinKeys.end(), joinConditions.begin(), joinConditions.end());
     auto leftInput = join->GetLeftInput();
     auto rightInput = join->GetRightInput();
 
     if (pushLeft.size()) {
-        auto leftLambda = BuildFilterLambdaFromConjuncts(leftInput->Pos, pushLeft, ctx.ExprCtx, props.PgSyntax);
-        leftInput = std::make_shared<TOpFilter>(leftInput, input->Pos, leftLambda);
+        auto leftExpr = MakeConjunction(pushLeft, props.PgSyntax);
+        leftInput = std::make_shared<TOpFilter>(leftInput, input->Pos, leftExpr);
     }
 
     if (pushRight.size()) {
         if (join->JoinKind == "Left") {
-            TVector<TFilterInfo> predicatesForRightSide;
+            TVector<TExpression> predicatesForRightSide;
             for (const auto &predicate : pushRight) {
-                if (IsNullRejectingPredicate(predicate, ctx.ExprCtx)) {
+                if (IsNullRejectingPredicate(predicate)) {
                     predicatesForRightSide.push_back(predicate);
                 } else {
                     topLevelPreds.push_back(predicate);
                 }
             }
             if (predicatesForRightSide.size()) {
-                auto rightLambda = BuildFilterLambdaFromConjuncts(rightInput->Pos, pushRight, ctx.ExprCtx, props.PgSyntax);
-                rightInput = std::make_shared<TOpFilter>(rightInput, input->Pos, rightLambda);
+                auto rightExpr = MakeConjunction(pushRight, props.PgSyntax);
+                rightInput = std::make_shared<TOpFilter>(rightInput, input->Pos, rightExpr);
                 join->JoinKind = "Inner";
-            } else {
+            } else if (!pushLeft.size()) {
                 return input;
             }
         } else {
-            auto rightLambda = BuildFilterLambdaFromConjuncts(rightInput->Pos, pushRight, ctx.ExprCtx, props.PgSyntax);
-            rightInput = std::make_shared<TOpFilter>(rightInput, input->Pos, rightLambda);
+            auto rightExpr = MakeConjunction(pushRight, props.PgSyntax);
+            rightInput = std::make_shared<TOpFilter>(rightInput, input->Pos, rightExpr);
         }
-    }
-
-    if (join->JoinKind == "Cross" && joinConditions.size()) {
-        join->JoinKind = "Inner";
     }
 
     join->SetLeftInput(leftInput);
     join->SetRightInput(rightInput);
 
     if (topLevelPreds.size()) {
-        auto topFilterLambda = BuildFilterLambdaFromConjuncts(join->Pos, topLevelPreds, ctx.ExprCtx, props.PgSyntax);
-        output =  std::make_shared<TOpFilter>(join, input->Pos, topFilterLambda);
+        auto topFilterExpr = MakeConjunction(topLevelPreds, props.PgSyntax);
+        output =  std::make_shared<TOpFilter>(join, input->Pos, topFilterExpr);
     } else {
         output = join;
     }
 
     return output;
+}
+
+bool IsSuitableToApplyPeephole(const std::shared_ptr<IOperator>& input) {
+    if (input->Kind != EOperator::Filter) {
+        return false;
+    }
+
+    const auto filter = CastOperator<TOpFilter>(input);
+    const auto lambda = TCoLambda(filter->FilterExpr.Node);
+    auto peepholeIsNeeded = [&](const TExprNode::TPtr& node) -> bool {
+        // Here is a list of Callables for which peephole is needed.
+        if (node->IsCallable({"SqlIn"})) {
+            return true;
+        }
+        return false;
+    };
+
+    return !!FindNode(lambda.Body().Ptr(), peepholeIsNeeded);
+}
+
+std::shared_ptr<IOperator> TPeepholePredicate::SimpleMatchAndApply(const std::shared_ptr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
+    Y_UNUSED(props);
+    if (!IsSuitableToApplyPeephole(input)) {
+        return input;
+    }
+
+    const auto filter = CastOperator<TOpFilter>(input);
+    const auto lambda = TCoLambda(filter->FilterExpr.Node);
+    TVector<const TTypeAnnotationNode*> argTypes{lambda.Args().Arg(0).Ptr()->GetTypeAnn()};
+    // Closure an original predicate, we cannot call `Peephole` for free args.
+    // clang-format off
+    auto predicateClosure = Build<TKqpPredicateClosure>(ctx.ExprCtx, input->Pos)
+        .Lambda<TCoLambda>()
+            .Args({"arg"})
+            .Body<TExprApplier>()
+                .Apply(lambda)
+                .With(lambda.Args().Arg(0), "arg")
+            .Build()
+        .Build()
+        .ArgsType(ExpandType(input->Pos, *ctx.ExprCtx.MakeType<TTupleExprType>(argTypes), ctx.ExprCtx))
+    .Done();
+    // clang-format on
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Before peephole: " << KqpExprToPrettyString(predicateClosure, ctx.ExprCtx);
+
+    TExprNode::TPtr afterPeephole;
+    bool hasNonDeterministicFunctions;
+    // Using a special PeepholeTypeAnnTransformer.
+    if (const auto status = PeepHoleOptimizeNode(predicateClosure.Ptr(), afterPeephole, ctx.ExprCtx, ctx.TypeCtx, ctx.PeepholeTypeAnnTransformer.Get(),
+                                                 hasNonDeterministicFunctions);
+        status != IGraphTransformer::TStatus::Ok) {
+        YQL_CLOG(ERROR, ProviderKqp) << "[NEW RBO] Peephole failed with status: " << status << Endl;
+        return input;
+    }
+    Y_ENSURE(afterPeephole);
+    YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] After peephole: " << KqpExprToPrettyString(TExprBase(afterPeephole), ctx.ExprCtx);
+
+    auto lambdaAfterPeephole = TExprBase(afterPeephole).Cast<TKqpPredicateClosure>().Lambda();
+    // clang-format off
+    auto newLambda = Build<TCoLambda>(ctx.ExprCtx, input->Pos)
+        .Args({"arg"})
+        .Body<TExprApplier>()
+            .Apply(lambdaAfterPeephole.Body())
+            .With(lambdaAfterPeephole.Args().Arg(0), "arg")
+        .Build()
+    .Done().Ptr();
+    // clang-format on
+
+    auto newFilterExpr = TExpression(newLambda, filter->FilterExpr.Ctx, filter->FilterExpr.PlanProps);
+    return std::make_shared<TOpFilter>(filter->GetInput(), input->Pos, newFilterExpr);
 }
 
 bool IsSuitableToPushPredicateToColumnTables(const std::shared_ptr<IOperator>& input) {
@@ -659,16 +915,17 @@ bool IsSuitableToPushPredicateToColumnTables(const std::shared_ptr<IOperator>& i
 
     const auto filter = CastOperator<TOpFilter>(input);
     const auto maybeRead = filter->GetInput();
-    return ((maybeRead->Kind == EOperator::Source) && (CastOperator<TOpRead>(maybeRead)->GetTableStorageType() == NYql::EStorageType::ColumnStorage) && filter->GetTypeAnn());
+    return ((maybeRead->Kind == EOperator::Source) && (CastOperator<TOpRead>(maybeRead)->GetTableStorageType() == NYql::EStorageType::ColumnStorage) &&
+            filter->GetTypeAnn());
 }
 
-std::shared_ptr<IOperator> TPushOlapFilterRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
+std::shared_ptr<IOperator> TPushOlapFilterRule::SimpleMatchAndApply(const std::shared_ptr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) {
     Y_UNUSED(props);
     if (!ctx.KqpCtx.Config->HasOptEnableOlapPushdown()) {
         return input;
     }
 
-    const TPushdownOptions pushdownOptions(ctx.KqpCtx.Config->EnableOlapScalarApply, ctx.KqpCtx.Config->EnableOlapSubstringPushdown,
+    const TPushdownOptions pushdownOptions(ctx.KqpCtx.Config->GetEnableOlapScalarApply(), ctx.KqpCtx.Config->GetEnableOlapSubstringPushdown(),
                                            /*StripAliasPrefixForColumnName=*/true);
     if (!IsSuitableToPushPredicateToColumnTables(input)) {
         return input;
@@ -676,7 +933,7 @@ std::shared_ptr<IOperator> TPushOlapFilterRule::SimpleMatchAndAppy(const std::sh
 
     const auto filter = CastOperator<TOpFilter>(input);
     const auto read = CastOperator<TOpRead>(filter->GetInput());
-    const auto lambda = TCoLambda(filter->FilterLambda);
+    const auto lambda = TCoLambda(filter->FilterExpr.Node);
     const auto& lambdaArg = lambda.Args().Arg(0).Ref();
     TExprBase predicate = lambda.Body();
 
@@ -743,7 +1000,7 @@ std::shared_ptr<IOperator> TPushOlapFilterRule::SimpleMatchAndAppy(const std::sh
  * Initially we build CBO only for joins that don't have other joins or CBO trees as arguments
  * There could be an intermediate filter in between, we also check that
  */
-std::shared_ptr<IOperator> TBuildInitialCBOTreeRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TBuildInitialCBOTreeRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
 
@@ -773,7 +1030,7 @@ std::shared_ptr<IOperator> TBuildInitialCBOTreeRule::SimpleMatchAndAppy(const st
  * FIXME: Add maybes to make matching look simpler
  * FIXME: Support other joins for filter push-out, refactor into a lambda to apply to both sides
  */
-std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
 
@@ -790,15 +1047,15 @@ std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndAppy(const std::sha
 
         bool leftSideCBOTree = true;
 
-        auto findCBOTree = [&join](const std::shared_ptr<IOperator>& op, 
-                std::shared_ptr<TOpCBOTree>& cboTree, 
+        auto findCBOTree = [&join](const std::shared_ptr<IOperator>& op,
+                std::shared_ptr<TOpCBOTree>& cboTree,
                 std::shared_ptr<TOpFilter>& maybeFilter) {
 
             if (op->Kind == EOperator::CBOTree) {
                 cboTree = CastOperator<TOpCBOTree>(op);
                 return true;
             }
-            if (op->Kind == EOperator::Filter && 
+            if (op->Kind == EOperator::Filter &&
                     CastOperator<TOpFilter>(op)->GetInput()->Kind == EOperator::CBOTree &&
                     join->JoinKind == "Inner") {
 
@@ -814,7 +1071,7 @@ std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndAppy(const std::sha
             if (!findCBOTree(rightInput, cboTree, maybeFilter)) {
                 return input;
             } else {
-                leftSideCBOTree = true;
+                leftSideCBOTree = false;
             }
         }
 
@@ -841,7 +1098,7 @@ std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndAppy(const std::sha
         }
 
         if (maybeFilter && maybeAnotherFilter) {
-            maybeFilter = FuseFilters(maybeFilter, maybeAnotherFilter, ctx.ExprCtx);
+            maybeFilter = FuseFilters(maybeFilter, maybeAnotherFilter, props.PgSyntax);
         } else if (maybeAnotherFilter) {
             maybeFilter = maybeAnotherFilter;
         }
@@ -860,7 +1117,7 @@ std::shared_ptr<IOperator> TExpandCBOTreeRule::SimpleMatchAndAppy(const std::sha
 /**
  * Convert unoptimized CBOTrees back into normal operators
  */
-std::shared_ptr<IOperator> TInlineCBOTreeRule::SimpleMatchAndAppy(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+std::shared_ptr<IOperator> TInlineCBOTreeRule::SimpleMatchAndApply(const std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(ctx);
     Y_UNUSED(props);
 
@@ -875,7 +1132,7 @@ std::shared_ptr<IOperator> TInlineCBOTreeRule::SimpleMatchAndAppy(const std::sha
 /**
  * Assign stages and build stage graph in the process
  */
-bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
+bool TAssignStagesRule::MatchAndApply(std::shared_ptr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) {
     Y_UNUSED(props);
 
     auto nodeName = input->ToString(ctx.ExprCtx);
@@ -886,7 +1143,7 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
         return false;
     }
 
-    for (const auto &child : input->Children) {
+    for (const auto& child : input->Children) {
         if (!child->Props.StageId.has_value()) {
             YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << nodeName << " child with unassigned stage";
             return false;
@@ -928,7 +1185,7 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
         else {
             TVector<TInfoUnit> leftShuffleKeys;
             TVector<TInfoUnit> rightShuffleKeys;
-            for (auto key : join->JoinKeys) {
+            for (const auto& key : join->JoinKeys) {
                 leftShuffleKeys.push_back(key.first);
                 rightShuffleKeys.push_back(key.second);
             }
@@ -940,6 +1197,7 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
     } else if (input->Kind == EOperator::Filter || input->Kind == EOperator::Map) {
         auto childOp = CastOperator<IUnaryOperator>(input)->GetInput();
         auto prevStageId = *(childOp->Props.StageId);
+        UpdateNumOfConsumers(childOp);
 
         // If the child operator is a source, it requires its own stage
         // So we have build a new stage for current operator
@@ -955,7 +1213,7 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
                     break;
                 }
                 case NYql::EStorageType::ColumnStorage: {
-                    connection.reset(new TUnionAllConnection(NYql::EStorageType::ColumnStorage));
+                    connection.reset(new TUnionAllConnection(NYql::EStorageType::ColumnStorage, props.StageGraph.GetOutputIndex(prevStageId)));
                     break;
                 }
                 default: {
@@ -992,6 +1250,8 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
         props.StageGraph.Connect(prevStageId, newStageId,conn);
     } else if (input->Kind == EOperator::UnionAll) {
         auto unionAll = CastOperator<TOpUnionAll>(input);
+        UpdateNumOfConsumers(unionAll->GetLeftInput());
+        UpdateNumOfConsumers(unionAll->GetRightInput());
 
         auto leftStage = unionAll->GetLeftInput()->Props.StageId;
         auto rightStage = unionAll->GetRightInput()->Props.StageId;
@@ -999,10 +1259,12 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
         auto newStageId = props.StageGraph.AddStage();
         unionAll->Props.StageId = newStageId;
 
-        props.StageGraph.Connect(*leftStage, newStageId,
-                                 std::make_shared<TUnionAllConnection>(props.StageGraph.GetStorageType(*leftStage)));
-        props.StageGraph.Connect(*rightStage, newStageId,
-                                 std::make_shared<TUnionAllConnection>(props.StageGraph.GetStorageType(*rightStage)));
+        props.StageGraph.Connect(
+            *leftStage, newStageId,
+            std::make_shared<TUnionAllConnection>(props.StageGraph.GetStorageType(*leftStage), props.StageGraph.GetOutputIndex(*leftStage)));
+        props.StageGraph.Connect(
+            *rightStage, newStageId,
+            std::make_shared<TUnionAllConnection>(props.StageGraph.GetStorageType(*rightStage), props.StageGraph.GetOutputIndex(*rightStage)));
 
         YQL_CLOG(TRACE, CoreDq) << "Assign stages union_all";
     } else if (input->Kind == EOperator::Aggregate) {
@@ -1013,7 +1275,7 @@ bool TAssignStagesRule::MatchAndAppy(std::shared_ptr<IOperator> &input, TRBOCont
         aggregate->Props.StageId = newStageId;
         if (!aggregate->KeyColumns.empty()) {
             props.StageGraph.Connect(inputStageId, newStageId,
-                                 std::make_shared<TShuffleConnection>(aggregate->KeyColumns, props.StageGraph.GetStorageType(inputStageId)));
+                                     std::make_shared<TShuffleConnection>(aggregate->KeyColumns, props.StageGraph.GetStorageType(inputStageId)));
         } else {
             props.StageGraph.Connect(inputStageId, newStageId, std::make_shared<TUnionAllConnection>(props.StageGraph.GetStorageType(inputStageId)));
         }

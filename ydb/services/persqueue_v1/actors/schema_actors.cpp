@@ -64,7 +64,7 @@ void TPQDescribeTopicActor::StateWork(TAutoPtr<IEventHandle>& ev) {
 
 
 void TPQDescribeTopicActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-    Y_ABORT_UNLESS(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
+    AFL_ENSURE(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
     if (ReplyIfNotTopic(ev)) {
         return;
     }
@@ -513,6 +513,12 @@ bool TDescribeTopicActorImpl::StateWork(TAutoPtr<IEventHandle>& ev, const TActor
     return true;
 }
 
+void TDescribeTopicActorImpl::PassAway(const TActorContext& ctx) {
+    for (auto& [_, tablet] : Tablets) {
+        NTabletPipe::CloseClient(ctx, tablet.Pipe);
+    }
+}
+
 void TDescribeTopicActor::StateWork(TAutoPtr<IEventHandle>& ev) {
     if (!TDescribeTopicActorImpl::StateWork(ev, this->ActorContext())) {
         TBase::StateWork(ev);
@@ -563,7 +569,7 @@ void TDescribeTopicActorImpl::RestartTablet(ui64 tabletId, const TActorContext& 
         if (GotLocation && GotReadSessions) {
             return;
         }
-        BalancerPipe = nullptr;
+        BalancerPipe = {};
     }
 
     NTabletPipe::CloseClient(ctx, tabletInfo.Pipe);
@@ -586,17 +592,17 @@ void TDescribeTopicActorImpl::Handle(TEvPQProxy::TEvRequestTablet::TPtr& ev, con
             return;
         }
         if (!GotLocation) {
-            Y_ABORT_UNLESS(RequestsInfly > 0);
+            AFL_ENSURE(RequestsInfly > 0);
             --RequestsInfly;
         }
         if (!GotReadSessions) {
-            Y_ABORT_UNLESS(RequestsInfly > 0);
+            AFL_ENSURE(RequestsInfly > 0);
             --RequestsInfly;
         }
     } else if (tabletInfo.ResultRecived) {
         return;
     } else {
-        Y_ABORT_UNLESS(RequestsInfly > 0);
+        AFL_ENSURE(RequestsInfly > 0);
         --RequestsInfly;
     }
 
@@ -621,7 +627,7 @@ void TDescribeTopicActorImpl::RequestTablet(TTabletInfo& tablet, const TActorCon
         tablet.Pipe = CreatePipe(tablet.TabletId, ctx);
 
     if (tablet.TabletId == BalancerTabletId) {
-        BalancerPipe = &tablet.Pipe;
+        BalancerPipe = tablet.Pipe;
         RequestBalancer(ctx);
     } else {
         RequestPartitionStatus(tablet, ctx);
@@ -629,7 +635,7 @@ void TDescribeTopicActorImpl::RequestTablet(TTabletInfo& tablet, const TActorCon
 }
 
 void TDescribeTopicActorImpl::RequestBalancer(const TActorContext& ctx) {
-    Y_ABORT_UNLESS(BalancerTabletId);
+    AFL_ENSURE(BalancerTabletId);
     if (Settings.RequireLocation) {
         if (!GotLocation) {
             RequestPartitionsLocation(ctx);
@@ -682,16 +688,16 @@ void TDescribeTopicActorImpl::RequestPartitionsLocation(const TActorContext& ctx
         }
     }
     NTabletPipe::SendData(
-        ctx, *BalancerPipe,
+        ctx, BalancerPipe,
         new TEvPersQueue::TEvGetPartitionsLocation(partsVector)
     );
     ++RequestsInfly;
 }
 
 void TDescribeTopicActorImpl::RequestReadSessionsInfo(const TActorContext& ctx) {
-    Y_ABORT_UNLESS(Settings.Mode == TDescribeTopicActorSettings::EMode::DescribeConsumer);
+    AFL_ENSURE(Settings.Mode == TDescribeTopicActorSettings::EMode::DescribeConsumer);
     NTabletPipe::SendData(
-            ctx, *BalancerPipe,
+            ctx, BalancerPipe,
                     new TEvPersQueue::TEvGetReadSessionsInfo(NPersQueue::ConvertNewConsumerName(Settings.Consumer, ctx))
             );
     LOG_DEBUG_S(ctx, NKikimrServices::PQ_READ_PROXY, "DescribeTopicImpl " << ctx.SelfID.ToString() << ": Request sessions");
@@ -722,7 +728,7 @@ void TDescribeTopicActorImpl::Handle(NKikimr::TEvPersQueue::TEvStatusResponse::T
     }
 
     tabletInfo.ResultRecived = true;
-    Y_ABORT_UNLESS(RequestsInfly > 0);
+    AFL_ENSURE(RequestsInfly > 0);
     --RequestsInfly;
 
     NTabletPipe::CloseClient(ctx, tabletInfo.Pipe);
@@ -743,10 +749,10 @@ void TDescribeTopicActorImpl::Handle(NKikimr::TEvPersQueue::TEvReadSessionsInfoR
         return;
 
     auto it = Tablets.find(BalancerTabletId);
-    Y_ABORT_UNLESS(it != Tablets.end());
+    AFL_ENSURE(it != Tablets.end());
 
     GotReadSessions = true;
-    Y_ABORT_UNLESS(RequestsInfly > 0);
+    AFL_ENSURE(RequestsInfly > 0);
     --RequestsInfly;
 
     CheckCloseBalancerPipe(ctx);
@@ -764,14 +770,14 @@ void TDescribeTopicActorImpl::Handle(TEvPersQueue::TEvGetPartitionsLocationRespo
         return;
 
     auto it = Tablets.find(BalancerTabletId);
-    Y_ABORT_UNLESS(it != Tablets.end());
+    AFL_ENSURE(it != Tablets.end());
 
     const auto& record = ev->Get()->Record;
     if (record.GetStatus()) {
         auto res = ApplyResponse(ev, ctx);
         if (res) {
             GotLocation = true;
-            Y_ABORT_UNLESS(RequestsInfly > 0);
+            AFL_ENSURE(RequestsInfly > 0);
             --RequestsInfly;
 
             CheckCloseBalancerPipe(ctx);
@@ -791,8 +797,10 @@ void TDescribeTopicActorImpl::Handle(TEvPersQueue::TEvGetPartitionsLocationRespo
 void TDescribeTopicActorImpl::CheckCloseBalancerPipe(const TActorContext& ctx) {
     if (!GotLocation || !GotReadSessions)
         return;
-    NTabletPipe::CloseClient(ctx, *BalancerPipe);
-    *BalancerPipe = TActorId{};
+    if (BalancerPipe) {
+        NTabletPipe::CloseClient(ctx, BalancerPipe);
+        BalancerPipe = {};
+    }
     BalancerTabletId = 0;
 }
 
@@ -911,7 +919,7 @@ bool TDescribeTopicActor::ApplyResponse(
         TEvPersQueue::TEvGetPartitionsLocationResponse::TPtr& ev, const TActorContext&
 ) {
     const auto& record = ev->Get()->Record;
-    Y_ABORT_UNLESS(Settings.RequireLocation);
+    AFL_ENSURE(Settings.RequireLocation);
 
     for (auto i = 0u; i < std::min<ui64>(record.LocationsSize(), TotalPartitions); ++i) {
         const auto& location = record.GetLocations(i);
@@ -921,6 +929,10 @@ bool TDescribeTopicActor::ApplyResponse(
     return true;
 }
 
+void TDescribeTopicActor::PassAway() {
+    TDescribeTopicActorImpl::PassAway(ActorContext());
+    TBase::PassAway();
+}
 
 
 void TDescribeTopicActor::Reply(const TActorContext& ctx) {
@@ -1026,7 +1038,7 @@ bool TDescribeConsumerActor::ApplyResponse(
         TEvPersQueue::TEvGetPartitionsLocationResponse::TPtr& ev, const TActorContext&
 ) {
     const auto& record = ev->Get()->Record;
-    Y_ABORT_UNLESS(Settings.RequireLocation);
+    AFL_ENSURE(Settings.RequireLocation);
     for (auto i = 0u; i < std::min<ui64>(record.LocationsSize(), TotalPartitions); ++i) {
         const auto& location = record.GetLocations(i);
         auto* locationResult = Result.mutable_partitions(i)->mutable_partition_location();
@@ -1035,9 +1047,13 @@ bool TDescribeConsumerActor::ApplyResponse(
     return true;
 }
 
+void TDescribeConsumerActor::PassAway() {
+    TDescribeTopicActorImpl::PassAway(ActorContext());
+    TBase::PassAway();
+}
 
 void TDescribeTopicActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-    Y_ABORT_UNLESS(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
+    AFL_ENSURE(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
     if (ReplyIfNotTopic(ev)) {
         return;
     }
@@ -1087,7 +1103,7 @@ void TDescribeTopicActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEv
 }
 
 void TDescribeConsumerActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
-    Y_ABORT_UNLESS(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
+    AFL_ENSURE(ev->Get()->Request.Get()->ResultSet.size() == 1); // describe for only one topic
     if (ReplyIfNotTopic(ev)) {
         return;
     }
@@ -1261,7 +1277,7 @@ bool TDescribePartitionActor::NeedToRequestWithDescribeSchema(TAutoPtr<IEventHan
 
     auto evNav = *reinterpret_cast<typename TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr*>(&ev);
     auto const& entries = evNav->Get()->Request.Get()->ResultSet;
-    Y_ABORT_UNLESS(entries.size() == 1);
+    AFL_ENSURE(entries.size() == 1);
 
     if (entries.front().Status != NSchemeCache::TSchemeCacheNavigate::EStatus::AccessDenied) {
         // We do have access to the requested entity or there was an error.
@@ -1275,7 +1291,7 @@ bool TDescribePartitionActor::NeedToRequestWithDescribeSchema(TAutoPtr<IEventHan
 
 void TDescribePartitionActor::HandleCacheNavigateResponse(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
     auto const& entries = ev->Get()->Request.Get()->ResultSet;
-    Y_ABORT_UNLESS(entries.size() == 1); // describe for only one topic
+    AFL_ENSURE(entries.size() == 1); // describe for only one topic
     if (ReplyIfNotTopic(ev)) {
         return;
     }
@@ -1297,7 +1313,7 @@ void TDescribePartitionActor::ApplyResponse(TTabletInfo& tabletInfo, NKikimr::TE
     for (auto partData : record.GetPartResult()) {
         if ((ui32)partData.GetPartition() != Settings.Partitions[0])
             continue;
-        Y_ABORT_UNLESS((ui32)(partData.GetPartition()) == Settings.Partitions[0]);
+        AFL_ENSURE((ui32)(partData.GetPartition()) == Settings.Partitions[0]);
         partResult->set_partition_id(partData.GetPartition());
         partResult->set_active(true);
         FillPartitionStats(partData, partResult->mutable_partition_stats(), tabletInfo.NodeId);
@@ -1309,7 +1325,7 @@ bool TDescribePartitionActor::ApplyResponse(
 ) {
     const auto& record = ev->Get()->Record;
     if (Settings.Partitions) {
-        Y_ABORT_UNLESS(record.LocationsSize() == 1);
+        AFL_ENSURE(record.LocationsSize() == 1);
     }
 
     const auto& location = record.GetLocations(0);
@@ -1319,6 +1335,11 @@ bool TDescribePartitionActor::ApplyResponse(
     auto* locationResult = pResult->mutable_partition_location();
     SetPartitionLocation(location, locationResult);
     return true;
+}
+
+void TDescribePartitionActor::PassAway() {
+    TDescribeTopicActorImpl::PassAway(ActorContext());
+    TBase::PassAway();
 }
 
 void TDescribePartitionActor::RaiseError(
@@ -1336,7 +1357,7 @@ void TDescribePartitionActor::Reply(const TActorContext& ctx) {
         return;
     }
     if (Settings.RequireLocation) {
-        Y_ABORT_UNLESS(Result.partition().has_partition_location());
+        AFL_ENSURE(Result.partition().has_partition_location());
     }
     return ReplyWithResult(Ydb::StatusIds::SUCCESS, Result, ctx);
 }
@@ -1395,10 +1416,17 @@ bool TPartitionsLocationActor::ApplyResponse(
         partLocation.PartitionId = part.GetPartitionId();
         partLocation.Generation = part.GetGeneration();
         partLocation.NodeId = nodeId;
-        Response->Partitions.emplace_back(std::move(partLocation));
+        if (TopicPartitionsIds.contains(partLocation.PartitionId)) {
+            Response->Partitions.emplace_back(std::move(partLocation));
+        }
     }
     Finalize();
     return true;
+}
+
+void TPartitionsLocationActor::PassAway() {
+    TDescribeTopicActorImpl::PassAway(ActorContext());
+    TBase::PassAway();
 }
 
 void TPartitionsLocationActor::Finalize() {

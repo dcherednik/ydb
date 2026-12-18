@@ -3,9 +3,11 @@ LIBRARY()
 SRCS(
     kqp_rbo_transformer.cpp
     kqp_operator.cpp
+    kqp_expression.cpp
+    kqp_stage_graph.cpp
+    kqp_rbo_utils.cpp
     kqp_rbo.cpp
     kqp_rbo_rules.cpp
-    kqp_convert_to_physical.cpp
     kqp_plan_conversion_utils.cpp
     kqp_rbo_type_ann.cpp
     kqp_rename_unused_stage.cpp
@@ -22,6 +24,7 @@ PEERDIR(
     ydb/core/kqp/opt/logical
     ydb/core/kqp/opt/peephole
     ydb/core/kqp/opt/physical
+    ydb/core/kqp/opt/rbo/physical_convertion
     ydb/library/yql/dq/common
     ydb/library/yql/dq/opt
     ydb/library/yql/dq/type_ann

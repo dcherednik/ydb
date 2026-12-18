@@ -323,8 +323,10 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
         UNIT_ASSERT_VALUES_EQUAL(count, 1);
     }
 
-    Y_UNIT_TEST(ExecuteQueryUpsertDoesntChangeIndexedValuesIfNotChanged) {
-        auto kikimr = DefaultKikimrRunner();
+    Y_UNIT_TEST_TWIN(ExecuteQueryUpsertDoesntChangeIndexedValuesIfNotChanged, UseStreamIndex) {
+        NKikimrConfig::TAppConfig app;
+        app.MutableTableServiceConfig()->SetEnableIndexStreamWrite(UseStreamIndex);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetQueryClient();
 
         auto settings = TExecuteQuerySettings()
@@ -1004,7 +1006,7 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
             auto [totalRows, totalBatches] = CalcRowsAndBatches(it);
 
             UNIT_ASSERT_VALUES_EQUAL(totalRows, 100);
-            UNIT_ASSERT_VALUES_EQUAL(totalBatches, 100);
+            UNIT_ASSERT_GE_C(totalBatches, 100, "At least 100 batches are expected"); // ignore final empty batch, if any
         }
 
         auto settings = TExecuteQuerySettings().OutputChunkMaxSize(10000);
@@ -1414,7 +1416,12 @@ Y_UNIT_TEST_SUITE(KqpQueryService) {
     }
 
     Y_UNIT_TEST(ExecStatsPlan) {
-        auto kikimr = DefaultKikimrRunner();
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetExtractPredicateParameterListSizeLimit(10000);
+        appConfig.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(true);
+        appConfig.MutableTableServiceConfig()->SetEnableSimpleProgramsSinglePartitionOptimization(true);
+
+        auto kikimr = DefaultKikimrRunner({}, appConfig);
         auto db = kikimr.GetQueryClient();
 
         auto params = TParamsBuilder()

@@ -2,89 +2,14 @@
 #include "select_builder.h"
 
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/statistics/common.h>
 #include <ydb/core/statistics/events.h>
 #include <util/generic/size_literals.h>
 #include <util/string/vector.h>
 
-#include <numbers>
-
 namespace NKikimr::NStat {
 
-class TCMSEval : public IColumnStatisticEval {
-    ui64 Width;
-    ui64 Depth = DEFAULT_DEPTH;
-    std::optional<ui32> Seq;
-
-    static constexpr ui64 MIN_WIDTH = 256;
-    static constexpr ui64 DEFAULT_DEPTH = 8;
-
-    TCMSEval(ui64 width) : Width(width) {}
-public:
-    static std::optional<TCMSEval> MaybeCreate(
-            const NKikimrStat::TSimpleColumnStatistics& simpleStats,
-            const NScheme::TTypeInfo&) {
-        if (simpleStats.GetCount() == 0 || simpleStats.GetCountDistinct() == 0) {
-            // Empty table
-            return std::nullopt;
-        }
-
-        const double n = simpleStats.GetCount();
-        const double ndv = simpleStats.GetCountDistinct();
-
-        if (ndv >= 0.8 * n) {
-            return std::nullopt;
-        }
-
-        const double c = 10;
-        const double eps = (c - 1) * (1 + std::log10(n / ndv)) / ndv;
-        const ui64 cmsWidth = std::max((ui64)MIN_WIDTH, (ui64)ceil(std::numbers::e_v<double> / eps));
-        return TCMSEval(cmsWidth);
-    }
-
-    EStatType GetType() const final { return EStatType::COUNT_MIN_SKETCH; }
-
-    size_t EstimateSize() const final { return Width * Depth * sizeof(ui32); }
-
-    void AddAggregations(const TString& columnName, TSelectBuilder& builder) final {
-        Seq = builder.AddUDAFAggregation(columnName, "CountMinSketch", Width, Depth);
-    }
-
-    TString ExtractData(const TVector<NYdb::TValue>& aggColumns) const final {
-        NYdb::TValueParser val(aggColumns.at(Seq.value()));
-        val.OpenOptional();
-        if (!val.IsNull()) {
-            const auto& bytes = val.GetBytes();
-            return TString(bytes.data(), bytes.size());
-        } else {
-            auto defaultVal = std::unique_ptr<TCountMinSketch>(
-                TCountMinSketch::Create(Width, Depth));
-            auto bytes = defaultVal->AsStringBuf();
-            return TString(bytes.data(), bytes.size());
-        }
-    }
-};
-
-TVector<EStatType> IColumnStatisticEval::SupportedTypes() {
-    return { EStatType::COUNT_MIN_SKETCH };
-}
-
-IColumnStatisticEval::TPtr IColumnStatisticEval::MaybeCreate(
-        EStatType statType,
-        const NKikimrStat::TSimpleColumnStatistics& simpleStats,
-        const NScheme::TTypeInfo& columnType) {
-    switch (statType) {
-    case EStatType::COUNT_MIN_SKETCH: {
-        auto maybeEval = TCMSEval::MaybeCreate(simpleStats, columnType);
-        if (!maybeEval) {
-            return TPtr{};
-        }
-        return std::make_unique<TCMSEval>(std::move(*maybeEval));
-    }
-    default:
-        return TPtr{};
-    }
-}
 
 class TAnalyzeActor::TScanActor : public TQueryBase {
 public:
@@ -164,8 +89,22 @@ void TAnalyzeActor::Bootstrap() {
     Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.release()));
 }
 
-void TAnalyzeActor::FinishWithFailure(TEvStatistics::TEvFinishTraversal::EStatus status) {
+void TAnalyzeActor::FinishWithFailure(
+        TEvStatistics::TEvFinishTraversal::EStatus status,
+        NYql::TIssue issue) {
     auto response = std::make_unique<TEvStatistics::TEvFinishTraversal>(status);
+    if (status != TEvStatistics::TEvFinishTraversal::EStatus::Success) {
+        TStringBuilder errMsg;
+        errMsg << "Analyzing table ";
+        if (!TableName.empty()) {
+            errMsg << TableName;
+        } else {
+            errMsg << "id: " << PathId.LocalPathId;
+        }
+        NYql::TIssue error(errMsg);
+        error.AddSubIssue(MakeIntrusive<NYql::TIssue>(std::move(issue)));
+        response->Issues.AddIssue(std::move(error));
+    }
     Send(Parent, response.release());
     PassAway();
 }
@@ -177,14 +116,15 @@ void TAnalyzeActor::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr&
 
     if (entry.Status != NSchemeCache::TSchemeCacheNavigate::EStatus::Ok) {
         SA_LOG_W("Navigate request failed with " << entry.Status
-            << ", operationId: " << OperationId
+            << ", operationId: " << OperationId.Quote()
             << ", PathId: " << PathId
             << ", DatabaseName: " << DatabaseName);
 
         FinishWithFailure(
             entry.Status == NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown
             ? TEvStatistics::TEvFinishTraversal::EStatus::TableNotFound
-            : TEvStatistics::TEvFinishTraversal::EStatus::InternalError);
+            : TEvStatistics::TEvFinishTraversal::EStatus::InternalError,
+            NYql::TIssue(TStringBuilder() << "Navigate request failed with " << entry.Status));
         return;
     }
 
@@ -201,10 +141,13 @@ void TAnalyzeActor::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr&
     CountSeq = stage1Builder.AddBuiltinAggregation({}, "count");
 
     auto addColumn = [&](const TSysTables::TTableColumnInfo& colInfo) {
-        Columns.emplace_back(colInfo.Id, colInfo.PType, colInfo.Name);
+        auto& col = Columns.emplace_back(colInfo.Id, colInfo.PType, colInfo.PTypeMod, colInfo.Name);
         // TODO: escape column names
-        Columns.back().CountDistinctSeq = stage1Builder.AddBuiltinAggregation(
-            colInfo.Name, "HLL");
+        col.CountDistinctSeq = stage1Builder.AddBuiltinAggregation(colInfo.Name, "HLL");
+        if (IColumnStatisticEval::AreMinMaxNeeded(col.Type)) {
+            col.MinSeq = stage1Builder.AddBuiltinAggregation(colInfo.Name, "min");
+            col.MaxSeq = stage1Builder.AddBuiltinAggregation(colInfo.Name, "max");
+        }
     };
     if (!RequestedColumnTags.empty()) {
         for (const auto& colTag : RequestedColumnTags) {
@@ -244,13 +187,28 @@ NKikimrStat::TSimpleColumnStatistics TAnalyzeActor::TColumnDesc::ExtractSimpleSt
     ui64 countDistinct = hllVal.GetOptionalUint64().value_or(0);
     result.SetCountDistinct(countDistinct);
 
+    result.SetTypeId(Type.GetTypeId());
+    if (NScheme::NTypeIds::IsParametrizedType(Type.GetTypeId())) {
+        NScheme::ProtoFromTypeInfo(Type, PgTypeMod, *result.MutableTypeInfo());
+    }
+
+    if (MinSeq) {
+        result.MutableMin()->CopyFrom(aggColumns.at(*MinSeq).GetProto());
+    }
+    if (MaxSeq) {
+        result.MutableMax()->CopyFrom(aggColumns.at(*MaxSeq).GetProto());
+    }
+
     return result;
 }
 
 void TAnalyzeActor::HandleStage1(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev) {
-    const auto& result = *ev->Get();
+    auto& result = *ev->Get();
     if (result.Status != Ydb::StatusIds::SUCCESS) {
-        FinishWithFailure(TEvStatistics::TEvFinishTraversal::EStatus::InternalError);
+        NYql::TIssue error(TStringBuilder() << "Stage 1 SELECT failed with " << result.Status);
+        FinishWithFailure(
+            TEvStatistics::TEvFinishTraversal::EStatus::InternalError,
+            std::move(error));
         return;
     }
 
@@ -264,7 +222,7 @@ void TAnalyzeActor::HandleStage1(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev) {
         auto simpleStats = col.ExtractSimpleStats(rowCount, result.AggColumns);
         Results.emplace_back(
             col.Tag,
-            NKikimr::NStat::SIMPLE_COLUMN,
+            EStatType::SIMPLE_COLUMN,
             simpleStats.SerializeAsString());
 
         for (auto type : supportedStatTypes) {
@@ -297,7 +255,10 @@ void TAnalyzeActor::HandleStage1(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev) {
 void TAnalyzeActor::HandleStage2(TEvPrivate::TEvAnalyzeScanResult::TPtr& ev) {
     const auto& result = *ev->Get();
     if (result.Status != Ydb::StatusIds::SUCCESS) {
-        FinishWithFailure(TEvStatistics::TEvFinishTraversal::EStatus::InternalError);
+        NYql::TIssue error(TStringBuilder() << "Stage 2 SELECT failed with " << result.Status);
+        FinishWithFailure(
+            TEvStatistics::TEvFinishTraversal::EStatus::InternalError,
+            std::move(error));
         return;
     }
 
