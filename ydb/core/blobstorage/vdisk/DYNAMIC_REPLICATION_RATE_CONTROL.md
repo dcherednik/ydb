@@ -82,14 +82,14 @@ needed.
 
 `ReadOnlineRt` is an existing `TPDiskMon::TIoCounters` group. PDisk increments
 its `Requests` and `Bytes` counters when a `HullOnlineRt` request arrives and
-increments `Results` when it completes. The controller reuses these counters;
-it does not add a second metric or inspect individual read sizes.
+increments `Results` when it completes. The controller reuses only the existing
+`Bytes` counter; it does not add a second metric or inspect individual read
+sizes.
 
 The primary input is the `Bytes` delta. Large reads naturally contribute more
 bytes, so they reduce the replication budget without a size cutoff or latency
-normalization. `Requests` and `Results` deltas are carried for monitoring and
-for detecting an abnormal completion backlog, but they do not affect the first
-control algorithm.
+normalization. Existing `Requests` and `Results` monitoring remains unchanged
+and is not duplicated in the controller sample.
 
 Balancing uses `HullLow`, and regular replication uses `HullOnlineOther`, so
 neither contributes to `ReadOnlineRt` while both remain subject to their
@@ -101,16 +101,14 @@ The PDisk actor wakeup follows `StatisticsUpdateIntervalMs`, which defaults to
 one second. PDisk, not NodeWarden, owns the five-second observation interval. It
 stores the monotonic time of the previous rate snapshot and, on each wakeup,
 checks whether at least five seconds have elapsed. Only then does it read the
-cumulative `ReadOnlineRt` counters and publish deltas from the previous
+cumulative `ReadOnlineRt.Bytes` counter and publish its delta from the previous
 snapshot:
 
 ```cpp
 struct TReplicationRateSample {
     ui32 PDiskId;
     ui64 WindowMicroseconds;
-    ui64 OnlineRtReadRequests;
     ui64 OnlineRtReadBytes;
-    ui64 OnlineRtReadResults;
 };
 ```
 
@@ -119,10 +117,10 @@ Send the snapshot to the existing NodeWarden service ID as a small local
 `TEvControllerUpdateDiskStatus`, which continues to be sent on every PDisk
 wakeup. No new monitoring counter and no new cluster protocol are required.
 
-The snapshot must not reset the monitoring counters. It stores previous values
-and calculates monotonically increasing counter deltas. Counter wrap or a value
-smaller than the stored value starts a new baseline and produces no decision
-for that window.
+The snapshot must not reset the monitoring counter. It stores the previous
+value and calculates a monotonically increasing counter delta. Counter wrap or
+a value smaller than the stored value starts a new baseline and produces no
+decision for that window.
 
 ## Controller placement and state
 
@@ -283,7 +281,7 @@ Expose per PDisk:
 - enabled and shadow-mode state;
 - current and calculated rate;
 - configured min and max rates;
-- `ReadOnlineRt` request, byte, and result deltas for the window;
+- `ReadOnlineRt` byte delta for the window;
 - calculated `ReadOnlineRt` bytes per second;
 - consecutive good-window count;
 - shared-quoter throttled time for the window;
@@ -316,7 +314,7 @@ convergence.
 - replication and foreground `AsyncRead` do not increment `ReadOnlineRt`;
 - large and small `HullOnlineRt` reads contribute their full byte sizes;
 - one-second PDisk wakeups do not publish a sample before five seconds elapse;
-- the first wakeup at or after five seconds publishes correct counter deltas;
+- the first wakeup at or after five seconds publishes the correct byte delta;
 - snapshotting does not reset the existing monitoring counters;
 - counter reset or wrap establishes a new baseline without producing an
   invalid rate decision.
