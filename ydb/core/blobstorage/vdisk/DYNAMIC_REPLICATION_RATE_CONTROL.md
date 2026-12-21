@@ -14,7 +14,7 @@ of every background request.
 
 The first version is load-based rather than latency-based. It reserves read
 bandwidth according to offered `ReadOnlineRt` bytes and uses existing latency
-monitoring only to validate the policy in shadow mode and during rollout.
+monitoring to validate the policy during canary rollout.
 
 The first version must:
 
@@ -173,7 +173,7 @@ For each five-second snapshot:
 2. If `DesiredRate > CurrentRate`, increment `IncreaseEligibleWindows`, capped
    at six. After six consecutive windows and only when the shared read quoter
    reported nonzero throttled time, increase by one bounded step toward
-   `DesiredRate`, reset the counter, and apply unless shadow mode is enabled.
+   `DesiredRate` and reset the counter.
 3. If the rates are equal, reset `IncreaseEligibleWindows` and hold the rate.
 
 This gives a fast decrease after one window of increased `ReadOnlineRt` load
@@ -214,9 +214,9 @@ production data shows that tuning is necessary.
 ## Future control improvements
 
 The first version intentionally does not implement the following mechanisms.
-Consider them only if shadow mode or production data shows oscillation,
-systematic underutilization, or weak correlation between `ReadOnlineRt.Bytes`
-and `GetFast` latency.
+Consider them only if disabled-mode telemetry, canary enforcement, or production
+data shows oscillation, systematic underutilization, or weak correlation
+between `ReadOnlineRt.Bytes` and `GetFast` latency.
 
 ### Stabilization around the desired rate
 
@@ -281,7 +281,6 @@ Minimal adaptive configuration per media type:
 ```text
 AdaptiveReadRate {
     Enabled = false
-    ShadowMode = false
 
     MediaType {
         MinReadBytesPerSecond
@@ -330,8 +329,8 @@ The first version deliberately accepts:
 - temporary over- or under-throttling while the controller converges.
 
 Existing `LogResponseTime` and `WriteResponseHullFresh` monitoring can be
-compared with replication rate offline during shadow rollout. No write-latency
-fields are added to the new snapshot.
+compared with replication rate during canary rollout. No write-latency fields
+are added to the new snapshot.
 
 Already scheduled events are not rescheduled by
 `TReplQuoter::UpdateBytesPerSecond()`. Measure the resulting delay in a focused
@@ -341,7 +340,7 @@ quoter test; no backlog model is required for the first version.
 
 Expose per PDisk:
 
-- enabled and shadow-mode state;
+- enabled state;
 - current and calculated rate;
 - configured min and max rates;
 - `ReadOnlineRt` byte delta for the window;
@@ -352,21 +351,17 @@ Expose per PDisk:
 - reason for the last decision;
 - time since the last snapshot.
 
-Shadow mode calculates decisions but does not update the quoter. It validates
-the relationship between `ReadOnlineRt` load and the calculated replication
-budget, but it is open loop and therefore does not prove closed-loop
-convergence.
-
 ## Rollout
 
-1. Deploy counter snapshotting, controller, and monitoring in shadow mode.
-   Compare `ReadOnlineRt` load, calculated rate, and existing read/write latency
-   monitoring on each media type.
-2. Enable enforcement with `MaxRate` equal to the old static rate. This permits
-   decreases without expanding the previous resource envelope.
-3. Raise `MaxRate` above the old static rate on a small set of nodes.
-4. Validate foreground latency and replication completion during idle load,
-   steady load, and foreground bursts.
+1. Deploy counter snapshotting, controller code, and monitoring with adaptive
+   control disabled. Validate `ReadOnlineRt` sampling without calculating or
+   applying adaptive rates.
+2. Enable enforcement on a small canary set with `MaxRate` equal to the old
+   static rate. This permits real closed-loop decreases without expanding the
+   previous resource envelope.
+3. Validate convergence, foreground latency, and replication completion during
+   idle load, steady load, and foreground bursts.
+4. Raise `MaxRate` above the old static rate on the canary set.
 5. Enable independently by media type and cluster.
 
 ## Test plan
@@ -396,8 +391,8 @@ convergence.
 - rates are clamped to positive min/max bounds;
 - missing snapshots hold the current rate;
 - config updates clamp the current rate;
-- enabled and shadow flags default to false and are applied independently;
-- disabled and shadow modes do not change current production behavior;
+- the enabled flag defaults to false;
+- disabled mode does not change current production behavior;
 - PDisk actor restart preserves controller state and current rate.
 
 ### Quoter and NodeWarden tests
