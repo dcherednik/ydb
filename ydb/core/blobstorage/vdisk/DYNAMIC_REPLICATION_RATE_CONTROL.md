@@ -144,7 +144,7 @@ For each PDisk the controller stores:
 
 ```text
 MinRate <= CurrentRate <= MaxRate
-ConsecutiveGoodWindows
+IncreaseEligibleWindows
 ```
 
 For every valid snapshot, calculate the observed latency-sensitive read rate:
@@ -169,12 +169,12 @@ the first version.
 For each five-second snapshot:
 
 1. If `DesiredRate < CurrentRate`, decrease immediately to `DesiredRate` and
-   reset `ConsecutiveGoodWindows`.
-2. If `DesiredRate > CurrentRate`, increment `ConsecutiveGoodWindows`, capped
+   reset `IncreaseEligibleWindows`.
+2. If `DesiredRate > CurrentRate`, increment `IncreaseEligibleWindows`, capped
    at six. After six consecutive windows and only when the shared read quoter
    reported nonzero throttled time, increase by one bounded step toward
    `DesiredRate`, reset the counter, and apply unless shadow mode is enabled.
-3. If the rates are equal, reset `ConsecutiveGoodWindows` and hold the rate.
+3. If the rates are equal, reset `IncreaseEligibleWindows` and hold the rate.
 
 This gives a fast decrease after one window of increased `ReadOnlineRt` load
 and a slow increase after about 30 seconds of lower load. An empty
@@ -201,15 +201,78 @@ Define the additive increase step as 10% of the configured maximum:
 IncreaseStep = max(1, ceil(MaxRate * 0.10))
 ```
 
-With one increase after every six good five-second windows, moving from a very
-small `MinRate` to `MaxRate` takes at most ten steps, or about five minutes. If
-production needs faster recovery, reduce the number of required good windows;
-do not enlarge the percentage step, which would make every media type jump too
-aggressively near its limit.
+With one increase after every six increase-eligible five-second windows, moving
+from a very small `MinRate` to `MaxRate` takes at most ten steps, or about five
+minutes. If production needs faster recovery, reduce the number of required
+increase-eligible windows; do not enlarge the percentage step, which would make
+every media type jump too aggressively near its limit.
 
-The 10% increase ratio, five-second interval, and six good windows should
-initially be code constants. They can become configuration only if production
-data shows that tuning is necessary.
+The 10% increase ratio, five-second interval, and six increase-eligible windows
+should initially be code constants. They can become configuration only if
+production data shows that tuning is necessary.
+
+## Future control improvements
+
+The first version intentionally does not implement the following mechanisms.
+Consider them only if shadow mode or production data shows oscillation,
+systematic underutilization, or weak correlation between `ReadOnlineRt.Bytes`
+and `GetFast` latency.
+
+### Stabilization around the desired rate
+
+A rate deadband can suppress changes caused by small window-to-window load
+fluctuations:
+
+```text
+RateDeadband = 0.05 * MaxRate
+
+DesiredRate < CurrentRate - RateDeadband -> decrease
+DesiredRate > CurrentRate + RateDeadband -> count an increase-eligible window
+otherwise                               -> hold
+```
+
+Another option is a short max-filter over two or three `ReadOnlineRt` windows.
+It prevents a temporary reduction in the observed foreground rate from being
+treated as immediately available bandwidth. The existing requirement for six
+increase-eligible windows already provides similar protection on the increase
+path, so add a max-filter only if measurements show that it adds value.
+
+### BBR-inspired bandwidth estimation
+
+A later controller may estimate available PDisk bandwidth from delivered
+foreground and replication throughput instead of treating configured
+`MaxRate` as the bandwidth budget. BBR-like ideas applicable here are:
+
+- keep a windowed maximum of observed delivered bandwidth;
+- distinguish a bandwidth-limited replication flow from an application-limited
+  one; the existing nonzero quoter-throttled-time check already serves this
+  purpose approximately;
+- pace replication through the existing read quoter.
+
+Do not add BBR gain cycling or deliberate bandwidth probes by default. Such
+probes intentionally overshoot the estimated capacity and may periodically
+hurt `GetFast` latency. A complete BBR analogue would also require actual
+delivered replication throughput and control of in-flight replication bytes,
+which are outside the first-version scope.
+
+### Vegas-inspired latency guard
+
+If `ReadOnlineRt.Bytes` does not protect `GetFast` latency sufficiently, add a
+secondary guard based on existing `HullOnlineRt` latency monitoring:
+
+```text
+QueueDelayEstimate = CurrentOnlineRtLatency - BaseOnlineRtLatency
+
+QueueDelayEstimate > HighThreshold -> decrease
+QueueDelayEstimate < LowThreshold  -> allow increase
+otherwise                          -> hold
+```
+
+Reuse the existing `GetResponseHullOnlineRt` histogram rather than introduce a
+new request class or monitoring metric. Before enforcement, define how to
+derive interval values from the cumulative histogram and validate the effects
+of request size, media type, sparse traffic, and an outdated minimum-latency
+baseline.
 
 ## Rate semantics and configuration
 
@@ -283,7 +346,7 @@ Expose per PDisk:
 - configured min and max rates;
 - `ReadOnlineRt` byte delta for the window;
 - calculated `ReadOnlineRt` bytes per second;
-- consecutive good-window count;
+- increase-eligible window count;
 - shared-quoter throttled time for the window;
 - rate increase/decrease counters;
 - reason for the last decision;
@@ -325,9 +388,9 @@ convergence.
 - the desired rate subtracts observed `ReadOnlineRt` bytes per second and is
   clamped to positive min/max bounds;
 - the increase step is 10% of `MaxRate`, rounded upward and clamped;
-- six good windows increase the rate only when throttled time is nonzero, then
-  reset the good-window counter;
-- six good windows without demand hold the counter and rate;
+- six increase-eligible windows increase the rate only when throttled time is
+  nonzero, then reset the counter;
+- six increase-eligible windows without demand hold the counter and rate;
 - an empty `ReadOnlineRt` window cannot increase the rate without replication
   throttling demand;
 - rates are clamped to positive min/max bounds;
@@ -354,7 +417,7 @@ PDisk:
 2. apply `GetFast` load and observe a one-window rate decrease proportional to
    `ReadOnlineRt.Bytes`;
 3. remove or reduce foreground load while replication still hits the quoter;
-4. observe a rate increase after six good windows;
+4. observe a rate increase after six increase-eligible windows;
 5. verify `GetFast` latency and eventual replication completion.
 
 Run at least one HDD and one SSD/NVMe case. Include small random and large
