@@ -3,18 +3,23 @@
 ## Status and scope
 
 This document proposes a deliberately simple controller that adjusts the
-per-PDisk replication read limit from foreground read latency. It is a design
-only; none of the described changes are implemented yet.
+per-PDisk replication read limit from the existing `ReadOnlineRt` load
+counters. It is a design only; none of the described changes are implemented
+yet.
 
 The controller may react with a delay of several seconds. Short periods with a
 rate that is too high or too low are acceptable. The design therefore favors a
 small implementation and predictable failure behavior over exact attribution
 of every background request.
 
+The first version is load-based rather than latency-based. It reserves read
+bandwidth according to offered `ReadOnlineRt` bytes and uses existing latency
+monitoring only to validate the policy in shadow mode and during rollout.
+
 The first version must:
 
 - preserve current behavior while disabled;
-- protect foreground read latency;
+- protect latency-sensitive `FastRead` and `Discover` traffic;
 - use otherwise idle PDisk bandwidth for replication;
 - operate independently for each PDisk;
 - keep every adaptive rate strictly positive because rate zero means unlimited;
@@ -39,141 +44,85 @@ The relevant limits have different scopes:
 | Replication token | Per destination PDisk | Unchanged |
 | Balancing reads | Share the replication read quoter | Follow the same adaptive rate |
 
-Regular replication VGets use `AsyncRead`, which maps to
-`NPriRead::HullOnlineOther`. They share the existing Forseti gate with
-foreground asynchronous reads; they are not `HullLow`. The scheduler class must
-not be changed by this feature.
+DSProxy `FastRead` and `Discover` requests map to
+`NPriRead::HullOnlineRt`. PDisk already accounts them in the existing
+`ReadOnlineRt` counters: `Requests`, `Bytes`, and `Results`.
 
-The VDisk query path already knows whether a regular VGet belongs to replication
-through `IsRepl()`, but this information is not carried by `TEvChunkRead` to
-PDisk. Without that marker, replication latency pollutes the foreground signal
-and the controller throttles replication in response to its own I/O.
+Regular replication VGets use `AsyncRead`, which maps to
+`NPriRead::HullOnlineOther` and is accounted in `ReadOnlineOther`. Therefore
+replication does not pollute `ReadOnlineRt`; the first version needs no new
+request marker or foreground-load metric. Foreground `AsyncRead` is not
+protected by the first version.
 
 ## Components
 
-The implementation consists of four parts:
+The implementation consists of three parts:
 
-1. propagate `IsRepl` for regular replication reads to PDisk;
-2. collect one five-second foreground-latency snapshot in PDisk;
-3. keep a plain controller class in each `TPDiskRecord`;
-4. update the existing shared read quoter from NodeWarden.
+1. snapshot five-second deltas of the existing PDisk `ReadOnlineRt` counters;
+2. keep a plain controller class in each `TPDiskRecord`;
+3. update the existing shared read quoter from NodeWarden.
 
 ```text
-regular VGet -> query IsRepl -> TEvChunkRead.IsRepl
-                                      |
-                                      v
-                PDisk foreground-read accumulator
-                       total latency in us
-                                      |
-                         snapshot every 5 s
-                                      |
-                                      v
-                       NodeWarden::TPDiskRecord
-                    TReplicationRateController
-                                      |
-                                      v
-                 ReplPDiskReadQuoter::UpdateBytesPerSecond
+FastRead / Discover -> HullOnlineRt -> existing ReadOnlineRt counters
+                                               |
+                                     delta every 5 s
+                                               |
+                                               v
+                                NodeWarden::TPDiskRecord
+                             TReplicationRateController
+                                               |
+                                               v
+                          ReplPDiskReadQuoter::UpdateBytesPerSecond
 ```
 
 No separate controller actor, actor ID, generation, or lifecycle protocol is
 needed.
 
-## Regular replication marker
+## PDisk load snapshot
 
-Add a boolean `IsRepl` flag, or an equivalent small origin enum, to the local
-PDisk read request path:
+`ReadOnlineRt` is an existing `TPDiskMon::TIoCounters` group. PDisk increments
+its `Requests` and `Bytes` counters when a `HullOnlineRt` request arrives and
+increments `Results` when it completes. The controller reuses these counters;
+it does not add a second metric or inspect individual read sizes.
 
-```text
-VDisk query IsRepl()
-  -> TEvChunkRead
-  -> internal TChunkRead/TChunkReadPiece
-  -> queue and completion accounting
-```
+The primary input is the `Bytes` delta. Large reads naturally contribute more
+bytes, so they reduce the replication budget without a size cutoff or latency
+normalization. `Requests` and `Results` deltas are carried for monitoring and
+for detecting an abnormal completion backlog, but they do not affect the first
+control algorithm.
 
-The marker has two uses:
+Balancing uses `HullLow`, and regular replication uses `HullOnlineOther`, so
+neither contributes to `ReadOnlineRt` while both remain subject to their
+existing scheduling and throttling rules.
 
-- exclude regular replication reads from the foreground latency accumulator;
-- count replication bytes in the PDisk snapshot if that is useful for
-  monitoring.
-
-The existing PDisk priority remains `HullOnlineOther`.
-
-### Phantom checks
-
-Phantom checks are intentionally not tagged in the first version. They travel
-from the destination replication job through DSProxy as ordinary `TEvGet` and
-reach source VDisks through a normal DSProxy queue. Propagating their origin
-would require coordinated changes in DSProxy, `TEvVGet`, and backpressure
-queues.
-
-Today these reads do not pass through `ReplPDiskReadQuoter`. Leaving them as
-unquoted `HullOnlineOther` reads is therefore not a regression. They are a small
-number of requests per replication job and are accepted as noise in the
-foreground signal. This noise is conservative: it can cause temporary extra
-throttling, but it cannot hide bad foreground latency.
-
-## PDisk latency snapshot
-
-### Observed requests
-
-The accumulator accepts a completed read when all conditions hold:
-
-- it is not marked `IsRepl`;
-- its priority is `HullOnlineRt` or `HullOnlineOther`;
-- its requested size does not exceed `MaxTrackedReadSizeBytes`, initially
-  256 KiB.
-
-The size cutoff keeps one signal meaningful across HDD, SSD, and NVMe without
-introducing size buckets. Large reads are excluded rather than normalized.
-
-Balancing uses `HullLow`, so it is naturally absent from the foreground signal
-while still consuming the shared replication read quota.
-
-### Measured value
-
-Measure total PDisk request time from request creation until device completion:
-
-```text
-TotalReadTime = CompletionTime - RequestCreationTime
-```
-
-This includes PDisk scheduler queue time and device/service time. It therefore
-captures scheduler contention on HDD and deep-device-queue contention on
-SSD/NVMe.
-
-The new accumulator must use high-resolution timestamps and microseconds.
-Existing `IncrementQueueTime()` rounds to whole milliseconds and is too coarse
-for solid-state devices. Existing monitoring counters remain unchanged.
-
-### Statistic and publication
-
-Use one fixed bounded histogram and report nearest-rank p90. With few samples,
-nearest-rank p90 naturally approaches the maximum, so no separate p90/p99/max
-policy is needed. A single sample is valid.
+### Publication
 
 The PDisk actor wakeup follows `StatisticsUpdateIntervalMs`, which defaults to
 one second. PDisk, not NodeWarden, owns the five-second observation interval. It
 stores the monotonic time of the previous rate snapshot and, on each wakeup,
-checks whether at least five seconds have elapsed. Only then does it atomically
-snapshot and reset the histogram:
+checks whether at least five seconds have elapsed. Only then does it read the
+cumulative `ReadOnlineRt` counters and publish deltas from the previous
+snapshot:
 
 ```cpp
 struct TReplicationRateSample {
     ui32 PDiskId;
-    ui64 ForegroundReadSamples;
-    ui64 ForegroundReadP90Us;
+    ui64 WindowMicroseconds;
+    ui64 OnlineRtReadRequests;
+    ui64 OnlineRtReadBytes;
+    ui64 OnlineRtReadResults;
 };
 ```
 
 Send the snapshot to the existing NodeWarden service ID as a small local
 `TEvReplRateSample`. This keeps it separate from the protobuf-backed
 `TEvControllerUpdateDiskStatus`, which continues to be sent on every PDisk
-wakeup. NodeWarden must not aggregate one-second percentile values: percentiles
-are not composable, and the complete five-second histogram exists only in
-PDisk. No new cluster protocol is required.
+wakeup. No new monitoring counter and no new cluster protocol are required.
 
-The completion path only increments bounded atomic histogram buckets. Snapshot
-rotation and event sending remain in the PDisk actor thread.
+The snapshot must not reset the monitoring counters. It stores previous values
+and calculates monotonically increasing counter deltas. Counter wrap or a value
+smaller than the stored value starts a new baseline and produces no decision
+for that window.
 
 ## Controller placement and state
 
@@ -185,8 +134,8 @@ rotation and event sending remain in the PDisk actor thread.
 - NodeWarden remains the only quoter writer;
 - `TPDiskRecord`, the quoter, current rate, and controller state survive a PDisk
   actor restart;
-- a restarted PDisk begins with an empty accumulator and sends a new snapshot
-  after five seconds.
+- a restarted PDisk establishes a new counter baseline and produces no rate
+  decision from the incomplete first window.
 
 No action is taken when a snapshot is missing. The controller holds its current
 rate until fresh data arrives.
@@ -200,46 +149,47 @@ MinRate <= CurrentRate <= MaxRate
 ConsecutiveGoodWindows
 ```
 
-The media type selects one `TargetP90Us`. Optionally `HullOnlineRt` and
-`HullOnlineOther` can have separate targets later; the first version combines
-them into one distribution and one target per media type.
-
-Use a fixed hysteresis ratio, for example:
+For every valid snapshot, calculate the observed latency-sensitive read rate:
 
 ```text
-GoodThreshold = 0.7 * TargetP90Us
+OnlineRtBytesPerSecond =
+    OnlineRtReadBytes * 1,000,000 / WindowMicroseconds
+
+AvailableReplicationRate =
+    max(0, MaxRate - OnlineRtBytesPerSecond)
+
+DesiredRate =
+    clamp(AvailableReplicationRate, MinRate, MaxRate)
 ```
+
+This deliberately uses a one-user-byte-to-one-replication-byte approximation.
+`MaxRate` is both the maximum replication rate on an idle PDisk and the read
+bandwidth budget shared with `ReadOnlineRt` traffic. It is not an estimate of
+all device work: writes, `HullOnlineOther`, and IOPS/seek cost are absent from
+the first version.
 
 For each five-second snapshot:
 
-1. If there are samples and `ForegroundReadP90Us > TargetP90Us`:
-   - set `CurrentRate = max(MinRate, ceil(CurrentRate * DecreaseFactor))`;
-   - reset `ConsecutiveGoodWindows`;
-   - apply the new rate unless shadow mode is enabled.
-2. Otherwise, if there are no samples or
-   `ForegroundReadP90Us < GoodThreshold`:
-   - increment `ConsecutiveGoodWindows`, capped at six;
-   - when it has reached six and the shared read quoter reported nonzero
-     throttled time in the current window, increase by one bounded step, clamp
-     to `MaxRate`, reset `ConsecutiveGoodWindows`, and apply unless in shadow
-     mode;
-   - when there is no throttling demand, keep the counter at six and hold the
-     rate.
-3. Otherwise, keep the rate and reset `ConsecutiveGoodWindows`.
+1. If `DesiredRate < CurrentRate`, decrease immediately to `DesiredRate` and
+   reset `ConsecutiveGoodWindows`.
+2. If `DesiredRate > CurrentRate`, increment `ConsecutiveGoodWindows`, capped
+   at six. After six consecutive windows and only when the shared read quoter
+   reported nonzero throttled time, increase by one bounded step toward
+   `DesiredRate`, reset the counter, and apply unless shadow mode is enabled.
+3. If the rates are equal, reset `ConsecutiveGoodWindows` and hold the rate.
 
-This gives a fast decrease after one bad window and a slow increase after about
-30 seconds of healthy latency. Zero samples and a few samples follow the same
-rule; light traffic does not freeze the controller.
+This gives a fast decrease after one window of increased `ReadOnlineRt` load
+and a slow increase after about 30 seconds of lower load. An empty
+`ReadOnlineRt` window produces `DesiredRate = MaxRate`; it does not bypass the
+replication-demand check.
 
 The demand check is deliberately narrow: increase only when the shared quoter's
 throttled time for the five-second window is greater than zero. Do not infer
 demand from throughput or token state.
 
-This demand gate is also a stalled-device safeguard. The accumulator records a
-sample only at completion, so a device whose requests never complete produces
-an apparently good zero-sample window. Replication reads stall as well, however,
-so the quoter stops accumulating throttled time and the controller cannot
-increase the rate. The demand check must not be removed as redundant.
+The demand gate prevents a low or absent `ReadOnlineRt` rate from raising the
+limit when replication has no work or is blocked elsewhere. It must not be
+removed as redundant.
 
 Reuse the merged throttled-time calculation already performed by
 `TEventsQuoter`. The shared per-PDisk quoter should expose a cumulative
@@ -259,9 +209,9 @@ production needs faster recovery, reduce the number of required good windows;
 do not enlarge the percentage step, which would make every media type jump too
 aggressively near its limit.
 
-`DecreaseFactor`, the 10% increase ratio, the 0.7 hysteresis ratio, five-second
-interval, and six good windows should initially be code constants. They can
-become configuration only if production data shows that tuning is necessary.
+The 10% increase ratio, five-second interval, and six good windows should
+initially be code constants. They can become configuration only if production
+data shows that tuning is necessary.
 
 ## Rate semantics and configuration
 
@@ -271,12 +221,10 @@ Minimal adaptive configuration per media type:
 AdaptiveReadRate {
     Enabled = false
     ShadowMode = false
-    MaxTrackedReadSizeBytes = 256 KiB
 
     MediaType {
         MinReadBytesPerSecond
         MaxReadBytesPerSecond
-        TargetForegroundReadP90Us
     }
 }
 ```
@@ -291,8 +239,8 @@ Rules:
 - adaptive min, max, initial, and fallback rates must be greater than zero;
 - zero is invalid in adaptive configuration because `TEventsQuoter` interprets
   zero as unlimited;
-- multiplicative decrease uses ceiling arithmetic and cannot round a positive
-  rate to zero;
+- subtraction is saturating, and the result is always clamped to the positive
+  `MinRate`;
 - invalid runtime adaptive configuration is rejected and the last valid
   configuration remains active;
 - dynconfig updates are handled synchronously by NodeWarden and clamp the
@@ -311,8 +259,10 @@ after updating the controller.
 
 The first version deliberately accepts:
 
-- phantom-check reads as conservative noise in the foreground signal;
-- large foreground reads being excluded by the size cutoff;
+- only `FastRead` and `Discover` (`HullOnlineRt`) being protected;
+- foreground `AsyncRead` (`HullOnlineOther`) being absent from the signal;
+- bytes being used as an approximation of device cost, without accounting for
+  HDD seek rate or request size distribution;
 - foreground writes being absent from the control signal;
 - already scheduled quoter events retaining the previous rate;
 - a five-second empty period after PDisk restart;
@@ -332,8 +282,9 @@ Expose per PDisk:
 
 - enabled and shadow-mode state;
 - current and calculated rate;
-- configured min, max, and p90 target;
-- foreground sample count and p90 in microseconds;
+- configured min and max rates;
+- `ReadOnlineRt` request, byte, and result deltas for the window;
+- calculated `ReadOnlineRt` bytes per second;
 - consecutive good-window count;
 - shared-quoter throttled time for the window;
 - rate increase/decrease counters;
@@ -341,14 +292,15 @@ Expose per PDisk:
 - time since the last snapshot.
 
 Shadow mode calculates decisions but does not update the quoter. It validates
-request classification and signal quality, but it is open loop and therefore
-does not prove closed-loop convergence.
+the relationship between `ReadOnlineRt` load and the calculated replication
+budget, but it is open loop and therefore does not prove closed-loop
+convergence.
 
 ## Rollout
 
-1. Deploy classification, accumulator, controller, and monitoring in shadow
-   mode. Compare the new read signal with existing read/write latency monitoring
-   on each media type.
+1. Deploy counter snapshotting, controller, and monitoring in shadow mode.
+   Compare `ReadOnlineRt` load, calculated rate, and existing read/write latency
+   monitoring on each media type.
 2. Enable enforcement with `MaxRate` equal to the old static rate. This permits
    decreases without expanding the previous resource envelope.
 3. Raise `MaxRate` above the old static rate on a small set of nodes.
@@ -358,41 +310,28 @@ does not prove closed-loop convergence.
 
 ## Test plan
 
-### Marker tests
+### Counter snapshot tests
 
-- regular replication `AsyncRead` reaches PDisk with `IsRepl = true`;
-- ordinary foreground `AsyncRead` reaches PDisk with `IsRepl = false`;
-- both retain `HullOnlineOther` scheduling priority;
-- replication samples do not enter the foreground histogram.
-
-Phantom checks are explicitly expected to remain unmarked in the first version.
-
-### Accumulator tests
-
-- only non-replication `HullOnlineRt` and `HullOnlineOther` reads at or below the
-  size cutoff are included;
-- total time includes queue and device time;
-- sub-millisecond samples retain microsecond resolution;
-- nearest-rank p90 is correct for one, a few, and many samples;
-- one-second PDisk wakeups do not reset or publish the histogram before five
-  seconds have elapsed;
-- the first wakeup at or after five seconds publishes one `TEvReplRateSample`
-  and resets the accumulator;
-- NodeWarden does not aggregate percentiles from shorter intervals;
-- concurrent completion updates and snapshot rotation are safe.
+- `FastRead` and `Discover` increment `ReadOnlineRt`;
+- replication and foreground `AsyncRead` do not increment `ReadOnlineRt`;
+- large and small `HullOnlineRt` reads contribute their full byte sizes;
+- one-second PDisk wakeups do not publish a sample before five seconds elapse;
+- the first wakeup at or after five seconds publishes correct counter deltas;
+- snapshotting does not reset the existing monitoring counters;
+- counter reset or wrap establishes a new baseline without producing an
+  invalid rate decision.
 
 ### Controller tests
 
-- one bad window decreases the rate;
-- multiplication rounds upward and never reaches zero;
+- increased `ReadOnlineRt` bytes decrease the desired rate after one window;
+- the desired rate subtracts observed `ReadOnlineRt` bytes per second and is
+  clamped to positive min/max bounds;
 - the increase step is 10% of `MaxRate`, rounded upward and clamped;
 - six good windows increase the rate only when throttled time is nonzero, then
   reset the good-window counter;
 - six good windows without demand hold the counter and rate;
-- a stalled device with zero completions and zero throttled-time delta cannot
-  increase the rate;
-- zero-sample and low-sample windows do not freeze the controller;
-- the hysteresis region holds the rate;
+- an empty `ReadOnlineRt` window cannot increase the rate without replication
+  throttling demand;
 - rates are clamped to positive min/max bounds;
 - missing snapshots hold the current rate;
 - config updates clamp the current rate;
@@ -410,26 +349,27 @@ Phantom checks are explicitly expected to remain unmarked in the first version.
 
 ### Functional test
 
-With real YDB processes, run foreground reads and replication on the same PDisk:
+With real YDB processes, run `GetFast` traffic and replication on the same
+PDisk:
 
 1. start replication with an active read-quoter limit;
-2. apply foreground load and observe one-window rate decrease when p90 exceeds
-   the target;
+2. apply `GetFast` load and observe a one-window rate decrease proportional to
+   `ReadOnlineRt.Bytes`;
 3. remove or reduce foreground load while replication still hits the quoter;
 4. observe a rate increase after six good windows;
-5. verify foreground latency recovery and eventual replication completion.
+5. verify `GetFast` latency and eventual replication completion.
 
-Run at least one HDD and one SSD/NVMe case. Include a light foreground workload
-to verify that nearest-rank p90 remains usable with few samples.
+Run at least one HDD and one SSD/NVMe case. Include small random and large
+sequential `GetFast` workloads to measure the limits of the byte-cost
+approximation.
 
 ## Recommended first implementation
 
 Implement only:
 
-1. `IsRepl` propagation for regular replication reads;
-2. a five-second microsecond total-latency histogram for small foreground reads;
-3. a plain `TReplicationRateController` inside `TPDiskRecord`;
-4. NodeWarden configuration, quoter update, and monitoring wiring.
+1. five-second deltas of the existing `ReadOnlineRt` counters;
+2. a plain `TReplicationRateController` inside `TPDiskRecord`;
+3. NodeWarden configuration, quoter update, and monitoring wiring.
 
 This keeps the existing scheduler, token protocol, network limits, write limit,
-phantom-check path, and replication state machine unchanged.
+VDisk/PDisk request path, and replication state machine unchanged.
