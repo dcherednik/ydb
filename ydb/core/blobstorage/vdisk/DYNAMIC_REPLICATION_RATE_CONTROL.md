@@ -64,7 +64,7 @@ Foreground PDisk reads
               |
               v
    Rolling latency accumulator
- p95/p99, sample count, busy time
+ max/p90/p99, sample count, busy time
               |
               | sample every 5 seconds
               v
@@ -91,23 +91,24 @@ controller and monitoring layout.
 A conceptual snapshot is:
 
 ```cpp
+struct TLatencyDistribution {
+    ui64 Samples;
+    ui64 MaxUs;
+    ui64 P90Us;
+    ui64 P99Us;
+};
+
 struct TForegroundReadLatencySample {
     ui32 PDiskId;
     ui64 PDiskIncarnation;
     TDuration ShortWindow;
     TDuration LongWindow;
-    ui64 OnlineRtSamples;
-    TDuration OnlineRtQueueP95;
-    TDuration OnlineRtQueueP99;
-    TDuration OnlineRtResponseP95;
-    TDuration OnlineRtResponseP99;
-    ui64 OnlineOtherSamples;
-    TDuration OnlineOtherQueueP95;
-    TDuration OnlineOtherQueueP99;
-    TDuration OnlineOtherResponseP95;
-    TDuration OnlineOtherResponseP99;
-    ui64 ForegroundLogWriteSamples;
-    TDuration ForegroundLogWriteResponseP99;
+    TLatencyDistribution OnlineRtQueue;
+    TLatencyDistribution OnlineRtResponse[SizeBucketCount];
+    TLatencyDistribution OnlineOtherQueue;
+    TLatencyDistribution OnlineOtherResponse[SizeBucketCount];
+    TLatencyDistribution ForegroundLogWriteResponse[SizeBucketCount];
+    TLatencyDistribution ForegroundFreshWriteResponse[SizeBucketCount];
     ui64 ReplicationBytes;
     ui64 BalancingBytes;
     ui64 QuoterThrottledMicroseconds;
@@ -136,33 +137,84 @@ request origin and keeps only the buckets and windows needed by the controller.
 The origin marker must be propagated to the PDisk request. For regular
 replication VGets, `IsRepl()` is already derived from the replication queue
 client in the VDisk query path, but `TEvChunkRead` currently carries only the
-priority class. Phantom checks go through a separate DSProxy path and must be
-explicitly tagged as replication-origin traffic as part of this change. The
-implementation must carry an `IsRepl` flag (or an equivalent I/O-origin enum)
-through `TEvChunkRead` and its internal request/completion objects so both queue
-and response accounting can exclude replication samples. All
-replication-generated paths must set the marker; otherwise they would both
-contaminate the foreground signal and escape replication-origin throughput
-accounting. Balancing remains distinguishable by its `HullLow` priority and
-should additionally be counted as a consumer of the shared adaptive quoter.
+priority class. The implementation must carry an `IsRepl` flag (or an equivalent
+I/O-origin enum) through `TEvChunkRead` and its internal request/completion
+objects so both queue and response accounting can exclude regular replication
+samples. Balancing remains distinguishable by its `HullLow` priority and should
+additionally be counted as a consumer of the shared adaptive quoter.
+
+Phantom checks require explicit end-to-end origin propagation in the first
+version. Their current path is:
+
+```text
+destination Hull replication job
+  -> TEvGet(PhantomCheck=true, AsyncRead)
+  -> DSProxy
+  -> normal DSProxy backpressure queue
+  -> TEvVGet(AsyncRead)
+  -> source VDisk, where IsRepl() is false
+  -> unquoted HullOnlineOther PDisk read
+```
+
+The required path is:
+
+1. the destination Hull replication job sets an internal replication-origin
+   marker on `TEvGet` in addition to `PhantomCheck`;
+2. DSProxy get/multiget request state preserves the marker;
+3. every generated `TEvVGet` carries the marker in its record independently of
+   the DSProxy queue-client type;
+4. the backpressure queue preserves it while routing the VGet to the source;
+5. source query `IsRepl()` is true when either the existing replication queue
+   client or the explicit record marker identifies replication;
+6. the query read actor uses `ReplPDiskReadQuoter` and copies the origin into
+   `TEvChunkRead`;
+7. PDisk excludes the read from foreground latency and includes its bytes in
+   replication demand/throughput.
+
+Changing only the latency label is insufficient: without step 6, phantom reads
+would still escape the actuator and demand signal. The marker is carried by
+inter-node VGet traffic, so mixed-version compatibility must be handled. An old
+source ignores it and treats the request as foreground/unquoted. Adaptive
+enforcement must therefore remain disabled until every possible source VDisk
+supports the marker; shadow monitoring may expose unsupported-marker counters.
+
+`RunPhantomChecks` admits batches of at most 32 items while the pre-batch
+in-flight item count is below 32, so at most 63 logical phantom items can be
+outstanding per destination replication job. This gives an additional nominal
+source-side pre-schedule term:
+
+```text
+B_phantom <= J * 63 * MaxVDiskBlobSize
+```
+
+where `J` is the number of destination replication jobs whose DSProxy fan-out
+reaches this source PDisk. Actual erasure parts are generally smaller, but the
+worst-case bound must use the maximum part/blob size.
 
 ### Actor lifecycle
 
 The push model requires a valid controller actor ID before PDisk starts. The
-NodeWarden lifecycle order should be:
+controller is tied to the `LocalPDisks` entry, like the quoter, rather than to a
+single PDisk actor incarnation. The NodeWarden lifecycle order should be:
 
 1. create the per-PDisk read/write quoters;
-2. register the controller and assign a new PDisk-controller incarnation;
-3. pass the controller actor ID and incarnation to the PDisk actor;
+2. register the persistent controller and give it ownership of read-rate
+   updates;
+3. assign a new sample incarnation and pass the controller actor ID and
+   incarnation to the PDisk actor;
 4. start PDisk and begin publishing samples;
-5. on PDisk stop or restart, stop accepting the old incarnation, terminate the
-   old controller, create the replacement controller, and only then start the
-   new PDisk incarnation.
+5. on PDisk restart, preserve both the quoter and controller, invalidate the old
+   sample incarnation, clear its latency windows, and start the new PDisk with a
+   new incarnation;
+6. terminate the controller only when the `LocalPDisks` entry is removed.
 
-The controller starts at the configured safe rate while no valid sample exists.
 Messages carry both PDisk ID and incarnation, so queued samples from the old
-actor are ignored after a restart. Destruction of a local PDisk also destroys
-its controller.
+actor are ignored after a restart. A PDisk actor restart does not reset the
+rate: the persistent controller retains `CurrentRate` while it waits for fresh
+samples. If the controller itself has to be recreated, it initializes from the
+quoter's current rate (requiring a read accessor, or an equivalent value stored
+in `TPDiskRecord`) and clamps it to the latest valid bounds; it does not reset to
+`MinRate`. This avoids slowing recovery immediately after a PDisk restart.
 
 ## Feedback signal
 
@@ -178,11 +230,11 @@ several VDisks.
 PDisk-local latency is a better control signal because it measures the resource
 whose replication rate is being adjusted. The proposed signal combines:
 
-1. foreground read queue latency, which directly reflects contention and is the
-   primary control signal;
-2. size-bucketed or size-normalized foreground read response latency, which can
-   detect service-time and seek degradation without confusing a changed request
-   size mix with pressure;
+1. foreground read queue latency measured in microseconds, which reflects
+   scheduler contention;
+2. size-bucketed or size-normalized foreground read response latency, which
+   detects device-queue and service-time contention without confusing a changed
+   request size mix with pressure;
 3. foreground log/fresh write latency, initially collected for shadow
    evaluation and later usable as a decrease-only safety signal on HDD;
 4. device busy time as a secondary guard and diagnostic signal.
@@ -190,6 +242,20 @@ whose replication rate is being adjusted. The proposed signal combines:
 `DeviceBusyTimeMsPerSec` alone is insufficient. It includes both foreground and
 replication I/O, so a successful replication workload naturally drives it close
 to 1000 ms/s even when no user traffic exists.
+
+Signal policy and targets are selected per media type:
+
+- HDD: queue latency is the primary signal; size-aware response latency is a
+  secondary decrease guard for seek/service-time degradation;
+- SSD and NVMe: size-aware response latency is mandatory and participates in
+  every rate decision; queue latency is secondary because a deep device queue
+  can keep the scheduler queue short while response latency grows.
+
+The existing `IncrementQueueTime` path rounds the request lifetime to whole
+milliseconds. That is too coarse for SSD/NVMe. The new controller accumulator
+must compute queue and response durations directly from the high-resolution
+timestamps and store microseconds. Existing millisecond monitoring remains
+unchanged for compatibility.
 
 ### Request classes
 
@@ -213,11 +279,27 @@ normalized pressure prevents a healthy best-effort class from hiding excessive
 latency in real-time reads.
 
 Aggregate response p99 is not a valid control signal because an 8 MiB HDD read
-is naturally much slower than a small read. Queue latency is therefore primary.
-Response latency is used only after normalization by request size or separation
-into stable size buckets. At least 100 samples are required before interpreting
-a p99 value. With fewer samples the controller must not increase the rate; an
-absolute extreme-latency guard may still request a decrease.
+is naturally much slower than a small read. Response latency is used only after
+normalization by request size or separation into stable size buckets.
+
+The statistic is selected from the available sample count independently for
+each class/signal/bucket:
+
+| Samples in the observation window | Statistic |
+|---:|---|
+| 0 | No observed latency pressure |
+| 1--9 | Maximum |
+| 10--99 | p90 |
+| 100 or more | p99 |
+
+Each statistic has a media-specific target. The maximum target is also the
+previously unnamed extreme-latency guard. This lets light traffic influence the
+controller without pretending that p99 is meaningful for a handful of samples.
+Zero and few samples follow the same rule: neither freezes the controller. An
+increase is allowed only when every available statistic is below its lower
+threshold, there is active limiting demand, and the long-window stability rule
+is satisfied. With zero samples there is simply no latency term to fail this
+test; with a few samples, max or p90 supplies that term.
 
 ### Windowing
 
@@ -229,6 +311,8 @@ Use asymmetric windows:
 
 The short window prevents old healthy samples from masking a foreground burst.
 The long window requires sustained spare capacity before replication expands.
+The long window may extend up to a configured maximum to collect enough samples,
+but it still uses max or p90 if light traffic never reaches 100 observations.
 
 The window must be time based rather than expressed as a fixed number of PDisk
 statistics frames because `StatisticsUpdateIntervalMs` is configurable. Every
@@ -244,16 +328,18 @@ For each PDisk it maintains:
 MinRate <= CurrentRate <= MaxRate
 ```
 
-For a short window with enough samples, calculate normalized pressure. Queue
-latency is mandatory; response terms are included only for calibrated size
-buckets:
+For the short window, select max, p90, or p99 using the table above and calculate
+normalized pressure. Signal selection is media-specific; response terms are
+mandatory for SSD/NVMe and use calibrated size buckets:
 
 ```text
 ReadPressure = max(
-    OnlineRtQueueP99       / OnlineRtQueueTarget,
-    OnlineOtherQueueP99    / OnlineOtherQueueTarget,
-    OnlineRtResponseP99[sizeBucket]    / OnlineRtResponseTarget[sizeBucket],
-    OnlineOtherResponseP99[sizeBucket] / OnlineOtherResponseTarget[sizeBucket])
+    SelectedOnlineRtQueue       / OnlineRtQueueTarget[selectedStatistic],
+    SelectedOnlineOtherQueue    / OnlineOtherQueueTarget[selectedStatistic],
+    SelectedOnlineRtResponse[sizeBucket]
+        / OnlineRtResponseTarget[selectedStatistic][sizeBucket],
+    SelectedOnlineOtherResponse[sizeBucket]
+        / OnlineOtherResponseTarget[selectedStatistic][sizeBucket])
 ```
 
 Recommended state transitions:
@@ -264,12 +350,11 @@ Recommended state transitions:
   only if the quoter actually throttled during the window or actual
   replication-plus-balancing throughput was close to `CurrentRate`;
 - `0.7 <= ReadPressure <= 1.0`: keep the current rate;
-- no foreground samples: do not increase unless there is also evidence that the
-  current rate is limiting active replication or balancing demand;
-- too few foreground samples: do not increase; keep the current rate unless an
-  extreme-latency guard requests a decrease;
-- device halt, I/O errors, stale telemetry, or extreme foreground latency:
-  immediately use the configured safe rate.
+- zero or few foreground samples: apply the same selected-statistic rule; an
+  increase still requires active limiting demand and sustained health over the
+  long window;
+- device halt, I/O errors, stale telemetry, or a maximum above its configured
+  media-specific target: immediately use the configured safe rate.
 
 Rate reduction should be faster than rate increase. This limits the latency
 impact of a foreground burst and reduces oscillation when the device is near
@@ -300,18 +385,21 @@ A minimal conceptual configuration is:
 AdaptiveReadRateEnabled
 ShadowMode
 
-MinReadBytesPerSecond
-MaxReadBytesPerSecond
+MediaType {
+    MinReadBytesPerSecond
+    MaxReadBytesPerSecond
 
-OnlineRtQueueP99TargetMs
-OnlineOtherQueueP99TargetMs
+    OnlineRtQueueTargetUs { Max, P90, P99 }
+    OnlineOtherQueueTargetUs { Max, P90, P99 }
 
-ResponseP99TargetMsByClassAndSizeBucket
+    ResponseTargetUsByClassSizeBucket { Max, P90, P99 }
+    SignalPolicy // HDD or solid-state policy
+}
 
 ControlIntervalMs
 DecreaseWindowMs
 IncreaseWindowMs
-MinP99Samples // must be at least 100
+MaxIncreaseWindowMs
 ```
 
 The initial decrease factor, dead band, number of stable windows, and increase
@@ -344,23 +432,24 @@ operators need different behavior.
 ### Single writer for the quoter
 
 `ApplyReplBrokerConfig()` currently writes the configured static rate directly
-to every existing quoter. That must not happen while adaptive control is
-enabled. There must be exactly one logical writer:
+to every existing quoter. Once a controller exists, that direct update path must
+be replaced in both static and adaptive modes. The controller is the only writer
+for the whole lifetime of a `LocalPDisks` entry:
 
-- adaptive control disabled: NodeWarden applies the static rate exactly as it
-  does today;
-- adaptive control enabled: NodeWarden sends new bounds, targets, and fallback
-  policy to the controller and does not call `UpdateBytesPerSecond()` for that
-  read quoter;
-- enabled-to-disabled transition: the controller applies the final static rate,
-  acknowledges the handoff, and terminates; only after the acknowledgement may
-  NodeWarden resume direct ownership;
-- disabled-to-enabled transition: NodeWarden stops writing before registering
-  the controller, and the controller applies its validated initial rate.
+- NodeWarden never updates an existing read quoter directly; every static or
+  adaptive configuration update is sent to the controller;
+- in disabled mode the controller simply applies the configured static rate,
+  reproducing current behavior;
+- in enabled mode it updates bounds and targets, clamps `CurrentRate`, and
+  applies the adaptive result;
+- the controller serializes dynconfig events and feedback decisions in its
+  mailbox.
 
-This ownership protocol serializes configuration pushes with controller
-decisions and prevents an unrelated dynconfig notification from resetting the
-adaptive rate.
+There is no enabled/disabled ownership handoff and no acknowledgement protocol.
+The initial quoter value used while the controller is being registered is the
+static configured rate. Once registered, the controller is the only code path
+that calls `UpdateBytesPerSecond()` for that per-PDisk read quoter. This prevents
+an unrelated dynconfig notification from resetting the adaptive rate.
 
 ## Current quoter limitation
 
@@ -392,17 +481,36 @@ item may exceed `ReplMaxResponseSize`, so a strict bound replaces that term with
 horizon is at most approximately `B_repl / OldRate` for this path.
 
 Balancing submits direct PDisk reads through the same quoter and adds a separate
-`B_balance` term. Its producer-side batch bound must be identified and included
-before enforcement is enabled:
+`B_balance` term. One balancing sender schedules all disk-backed items in one
+batch at once. Therefore one batch has the bound:
 
 ```text
-B_total <= B_repl + B_balance
+B_balance_batch <= BalancingBatchSize * MaxStoredBlobRecordSize
+```
+
+The default batch size is 32 and the default maximum VDisk blob data size is
+10 MiB, so one batch is approximately bounded by 320 MiB plus record headers.
+This is not yet a bound for all already-scheduled balancing I/O. A read batch
+times out after `ReadBatchTimeoutMs`, but events already scheduled by the quoter
+are not cancelled; balancing can advance and a later batch can add more events.
+Consequently, the current implementation has no simple single-batch bound for
+the accumulated `B_balance` backlog.
+
+The total expression remains:
+
+```text
+B_total <= B_repl + B_phantom + B_balance
 ```
 
 The quoter's 100 ms capacity bounds burst credit, not the future events already
 scheduled by concurrent producers. Tests must validate the calculated bound and
 the resulting transition time under the maximum supported number of local
 VDisk consumers.
+
+Establishing a finite total `B_balance` bound is a blocker for enforcement. The
+implementation must either cancel timed-out scheduled reads, prevent a new
+balancing batch until the old quoted reads are drained, or add an explicit
+shared byte bound. Shadow collection does not require this change.
 
 If measurements show an excessive backlog, a later implementation should use
 an actor-based quoter that owns a queue and recalculates its next wakeup when the
@@ -453,13 +561,15 @@ Expose at least the following values for every PDisk:
 
 - current and recommended replication read rate;
 - configured minimum and maximum rate;
-- foreground queue and response p95/p99 for both observed classes;
+- foreground queue and size-aware response max/p90/p99 for both observed
+  classes;
 - foreground sample counts;
 - device busy time;
 - number of rate increases and decreases;
 - reason and timestamp of the last decision;
 - controller state: disabled, shadow, stable, increasing, decreasing,
-  insufficient samples, stale telemetry, at minimum, or at maximum;
+  max-sample mode, p90 mode, p99 mode, stale telemetry, at minimum, or at
+  maximum;
 - actual replication read throughput;
 - actual balancing read throughput;
 - shared-quoter quoted bytes and throttled time/count;
@@ -485,7 +595,9 @@ The implementation must guarantee:
 - controller failure does not affect replication token ownership or the
   replication state machine;
 - node-level network limits remain enforced;
-- PDisk restart and removal also stop the associated controller;
+- PDisk actor restart preserves the controller and current rate but clears old
+  latency windows;
+- removal of the `LocalPDisks` entry stops the associated controller;
 - delayed samples from an old PDisk incarnation are ignored;
 - completion threads never send actor events or run the control algorithm.
 
@@ -495,15 +607,19 @@ controller instance.
 
 ## Rollout plan
 
-1. Implement origin propagation, collection, demand telemetry, and shadow mode
-   only. Verify that replication `AsyncRead` and phantom-check I/O never enter
-   foreground samples.
+1. Implement end-to-end replication-origin propagation, including the phantom
+   `TEvGet`/DSProxy/VGet path, high-resolution collection, demand telemetry, and
+   shadow mode only. Verify that regular and phantom replication `AsyncRead`
+   never enter foreground samples or escape the shared read quoter.
 2. Compare foreground signal, recommended rate, device busy time, actual
    replication/balancing throughput, and foreground write latency on HDD and
    SSD separately. Use trace replay to evaluate loop dynamics; live shadow mode
    alone cannot do so.
-3. Enable enforcement with `MaxRate` equal to the old static rate. This validates
-   rate decreases without increasing the previous resource envelope.
+3. Before enforcement, establish a finite total balancing pre-schedule bound by
+   changing or constraining the balancing path, and use a cluster compatibility
+   gate to ensure every possible source supports the phantom origin marker.
+   Then enable enforcement with `MaxRate` equal to the old static rate. This
+   validates rate decreases without increasing the previous resource envelope.
 4. Raise `MaxRate` above the old static rate on a limited set of nodes.
 5. Validate recovery time and foreground latency during idle periods, steady
    traffic, and sharp foreground bursts.
@@ -522,7 +638,9 @@ Use deterministic sequences of samples to cover:
 - min/max clamping;
 - rejection of zero min/max/initial/fallback rates;
 - ceiling behavior during multiplicative decrease;
-- empty and insufficient-sample windows;
+- zero-sample, max, p90, and p99 statistic selection;
+- light traffic can both decrease and increase the rate under the common rule;
+- HDD and solid-state media select their required signal sets independently;
 - stale telemetry and emergency fallback;
 - runtime configuration changes;
 - shadow mode;
@@ -534,11 +652,19 @@ Verify that:
 
 - non-replication `HullOnlineRt` and `HullOnlineOther` contribute to foreground
   samples;
-- replication `AsyncRead`, including phantom checks, does not contribute even
-  though it maps to `HullOnlineOther`;
+- regular replication `AsyncRead` does not contribute even though it maps to
+  `HullOnlineOther`;
+- the phantom-check marker survives `TEvGet`, DSProxy state, `TEvVGet`, the
+  backpressure queue, source query, and `TEvChunkRead`;
+- phantom reads use the shared read quoter and do not enter foreground samples;
+- old sources that do not understand the marker are detected and prevent
+  adaptive enforcement;
 - balancing and `HullLow` do not contribute to foreground samples but do
   contribute to shared-quoter demand/throughput;
 - short decrease and long increase windows expire samples by elapsed time;
+- queue and response values retain microsecond resolution below one millisecond;
+- SSD/NVMe pressure reacts to size-aware response latency even when queue
+  latency remains near zero;
 - completion-thread updates remain safe while the actor rotates a window;
 - sample counts and percentiles remain valid with concurrent completions.
 
@@ -552,7 +678,12 @@ directions, and measure:
 - delay retained by requests quoted before an increase;
 - the worst-case pre-scheduled backlog under the normal replication pipeline;
 - config pushes cannot overwrite an adaptively selected rate;
-- controller ownership handoff preserves exactly one quoter writer.
+- disabled and enabled configuration updates both pass through the controller,
+  preserving exactly one quoter writer;
+- PDisk actor restart preserves `CurrentRate`, rejects the old sample
+  incarnation, and starts with empty observation windows;
+- controller recreation initializes from the existing quoter rate rather than
+  resetting to `MinRate`.
 
 These measurements decide whether the existing quoter is sufficient or an
 actor-based queue is required.
@@ -575,6 +706,13 @@ verify the complete sequence:
 
 The test must record actual foreground latency and replication throughput rather
 than infer rate changes only from controller counters.
+
+Run this sequence for both a high-rate workload and a light workload such as
+five foreground reads per second. The light workload must demonstrate both a
+max/p90-driven decrease and a later demand-gated increase. A solid-state case
+must keep PDisk scheduler queue latency near zero while increasing device
+response latency, and verify that the mandatory size-aware response signal still
+reduces the replication rate.
 
 ## Alternatives considered
 
@@ -612,12 +750,15 @@ The minimum useful implementation is:
   the existing Forseti priority;
 - a typed PDisk-local foreground snapshot backed by a dedicated rolling
   accumulator;
+- microsecond latency accounting and media-specific signal policy, with
+  size-aware response latency required for SSD/NVMe;
+- max/p90/p99 selection that remains active under light foreground traffic;
 - a short decrease window and a longer increase window;
 - AIMD control between explicit per-media minimum and maximum rates;
 - demand-gated increases based on the shared quoter's own telemetry;
 - runtime updates of the existing shared `ReplPDiskReadQuoter`;
-- explicit single-writer ownership handoff between NodeWarden and the
-  controller;
+- a persistent controller as the single writer for both static and adaptive
+  modes;
 - unchanged node request/response limits and write rate;
 - disabled-by-default and shadow modes;
 - full monitoring of signal, decision, and actual replication throughput.
