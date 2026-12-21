@@ -151,7 +151,11 @@ Use one fixed bounded histogram and report nearest-rank p90. With few samples,
 nearest-rank p90 naturally approaches the maximum, so no separate p90/p99/max
 policy is needed. A single sample is valid.
 
-Every five seconds, PDisk atomically snapshots and resets:
+The PDisk actor wakeup follows `StatisticsUpdateIntervalMs`, which defaults to
+one second. PDisk, not NodeWarden, owns the five-second observation interval. It
+stores the monotonic time of the previous rate snapshot and, on each wakeup,
+checks whether at least five seconds have elapsed. Only then does it atomically
+snapshot and reset the histogram:
 
 ```cpp
 struct TReplicationRateSample {
@@ -161,11 +165,12 @@ struct TReplicationRateSample {
 };
 ```
 
-PDisk already sends `TEvControllerUpdateDiskStatus` to the NodeWarden service
-ID. Attach the local snapshot to that existing path, for example as a
-non-serialized field of the local event wrapper. NodeWarden consumes it before
-forwarding normal PDisk metrics to BlobStorage Controller. No new cluster
-protocol is required.
+Send the snapshot to the existing NodeWarden service ID as a small local
+`TEvReplRateSample`. This keeps it separate from the protobuf-backed
+`TEvControllerUpdateDiskStatus`, which continues to be sent on every PDisk
+wakeup. NodeWarden must not aggregate one-second percentile values: percentiles
+are not composable, and the complete five-second histogram exists only in
+PDisk. No new cluster protocol is required.
 
 The completion path only increments bounded atomic histogram buckets. Snapshot
 rotation and event sending remain in the PDisk actor thread.
@@ -230,31 +235,50 @@ The demand check is deliberately narrow: increase only when the shared quoter's
 throttled time for the five-second window is greater than zero. Do not infer
 demand from throughput or token state.
 
+This demand gate is also a stalled-device safeguard. The accumulator records a
+sample only at completion, so a device whose requests never complete produces
+an apparently good zero-sample window. Replication reads stall as well, however,
+so the quoter stops accumulating throttled time and the controller cannot
+increase the rate. The demand check must not be removed as redundant.
+
 Reuse the merged throttled-time calculation already performed by
 `TEventsQuoter`. The shared per-PDisk quoter should expose a cumulative
 throttled-microseconds value, and `TPDiskRecord` keeps the previous value to
 obtain the five-second delta. Existing per-VDisk throttling monitoring may remain
 unchanged. This is part of NodeWarden/quoter wiring, not a second demand model.
 
-`DecreaseFactor`, `IncreaseStep`, the 0.7 hysteresis ratio, five-second interval,
-and six good windows should initially be code constants. They can become
-configuration only if production data shows that tuning is necessary.
+Define the additive increase step as 10% of the configured maximum:
+
+```text
+IncreaseStep = max(1, ceil(MaxRate * 0.10))
+```
+
+With one increase after every six good five-second windows, moving from a very
+small `MinRate` to `MaxRate` takes at most ten steps, or about five minutes. If
+production needs faster recovery, reduce the number of required good windows;
+do not enlarge the percentage step, which would make every media type jump too
+aggressively near its limit.
+
+`DecreaseFactor`, the 10% increase ratio, the 0.7 hysteresis ratio, five-second
+interval, and six good windows should initially be code constants. They can
+become configuration only if production data shows that tuning is necessary.
 
 ## Rate semantics and configuration
 
 Minimal adaptive configuration per media type:
 
 ```text
-AdaptiveReadRateEnabled
-ShadowMode
+AdaptiveReadRate {
+    Enabled = false
+    ShadowMode = false
+    MaxTrackedReadSizeBytes = 256 KiB
 
-MediaType {
-    MinReadBytesPerSecond
-    MaxReadBytesPerSecond
-    TargetForegroundReadP90Us
+    MediaType {
+        MinReadBytesPerSecond
+        MaxReadBytesPerSecond
+        TargetForegroundReadP90Us
+    }
 }
-
-MaxTrackedReadSizeBytes // default 256 KiB
 ```
 
 Rules:
@@ -350,19 +374,29 @@ Phantom checks are explicitly expected to remain unmarked in the first version.
 - total time includes queue and device time;
 - sub-millisecond samples retain microsecond resolution;
 - nearest-rank p90 is correct for one, a few, and many samples;
-- snapshot resets the accumulator;
+- one-second PDisk wakeups do not reset or publish the histogram before five
+  seconds have elapsed;
+- the first wakeup at or after five seconds publishes one `TEvReplRateSample`
+  and resets the accumulator;
+- NodeWarden does not aggregate percentiles from shorter intervals;
 - concurrent completion updates and snapshot rotation are safe.
 
 ### Controller tests
 
 - one bad window decreases the rate;
 - multiplication rounds upward and never reaches zero;
-- six good windows increase the rate only when throttled time is nonzero;
+- the increase step is 10% of `MaxRate`, rounded upward and clamped;
+- six good windows increase the rate only when throttled time is nonzero, then
+  reset the good-window counter;
+- six good windows without demand hold the counter and rate;
+- a stalled device with zero completions and zero throttled-time delta cannot
+  increase the rate;
 - zero-sample and low-sample windows do not freeze the controller;
 - the hysteresis region holds the rate;
 - rates are clamped to positive min/max bounds;
 - missing snapshots hold the current rate;
 - config updates clamp the current rate;
+- enabled and shadow flags default to false and are applied independently;
 - disabled and shadow modes do not change current production behavior;
 - PDisk actor restart preserves controller state and current rate.
 
