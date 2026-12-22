@@ -23,6 +23,7 @@ SRCS(
     distconf_selfheal_ut.cpp
     distconf_ut.cpp
     node_warden_cache_ut.cpp
+    repl_rate_controller_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

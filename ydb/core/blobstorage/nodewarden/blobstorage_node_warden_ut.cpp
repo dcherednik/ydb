@@ -442,6 +442,35 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         AssertReplQuoterRate(NStorage::TNodeWardenTestPeer::GetReplPDiskWriteQuoter(warden, 3), 300'000'000);
     }
 
+    CUSTOM_UNIT_TEST(AdaptiveMaximumKeepsStaticRateUntilSamplesArriveAndCanBeRemoved) {
+        auto nodeWardenConfig = MakeIntrusive<TNodeWardenConfig>();
+        NStorage::TNodeWarden warden(nodeWardenConfig);
+        NStorage::TNodeWardenTestPeer::InitializeReplQuoters(warden, 10);
+        NStorage::TNodeWardenTestPeer::AddReplPDisk(warden, 1, NPDisk::DEVICE_TYPE_ROT, 10);
+
+        NKikimrBlobStorage::TNodeWardenServiceSet::TReplBrokerConfig adaptiveConfig;
+        auto *quota = adaptiveConfig.AddMediaTypeQuota();
+        quota->SetType(NKikimrBlobStorage::EPDiskType::ROT);
+        quota->SetReadBytesPerSecond(100'000'000);
+        quota->SetAdaptiveMaxReadBytesPerSecond(300'000'000);
+        NStorage::TNodeWardenTestPeer::ApplyReplBrokerConfig(warden, adaptiveConfig);
+
+        AssertReplQuoterRate(NStorage::TNodeWardenTestPeer::GetReplPDiskReadQuoter(warden, 1), 100'000'000);
+        const auto& controller = NStorage::TNodeWardenTestPeer::GetReplRateController(warden, 1);
+        UNIT_ASSERT(controller.IsEnabled());
+        UNIT_ASSERT_VALUES_EQUAL(controller.GetBaseRate(), 100'000'000);
+        UNIT_ASSERT_VALUES_EQUAL(controller.GetAdaptiveMaxRate().value(), 300'000'000);
+
+        NKikimrBlobStorage::TNodeWardenServiceSet::TReplBrokerConfig staticConfig;
+        quota = staticConfig.AddMediaTypeQuota();
+        quota->SetType(NKikimrBlobStorage::EPDiskType::ROT);
+        quota->SetReadBytesPerSecond(100'000'000);
+        NStorage::TNodeWardenTestPeer::ApplyReplBrokerConfig(warden, staticConfig);
+
+        AssertReplQuoterRate(NStorage::TNodeWardenTestPeer::GetReplPDiskReadQuoter(warden, 1), 100'000'000);
+        UNIT_ASSERT(!controller.IsEnabled());
+    }
+
     ui32 CreatePDisk(TTestActorRuntime &runtime, ui32 nodeIdx, TString path, ui64 guid, ui32 pdiskId, ui64 pDiskCategory,
             const NKikimrBlobStorage::TPDiskConfig* pdiskConfig = nullptr, TActorId nodeWarden = {}) {
         VERBOSE_COUT(" Creating pdisk");

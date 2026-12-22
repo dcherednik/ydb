@@ -196,6 +196,7 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(TEvBlobStorage::TEvControllerNodeServiceSetUpdate, Handle);
         hFunc(TEvBlobStorage::TEvUpdateGroupInfo, Handle);
         hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
+        hFunc(TEvBlobStorage::TEvReplRateSample, Handle);
         hFunc(TEvBlobStorage::TEvControllerGroupMetricsExchange, Handle);
         hFunc(TEvBlobStorage::TEvControllerSubscribeDatabaseSpace, Handle);
         hFunc(TEvBlobStorage::TEvControllerDatabaseSpaceState, Handle);
@@ -466,11 +467,11 @@ void TNodeWarden::ApplyReplBrokerConfig(
 
     ReplPDiskRates.clear();
     ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_ROT,
-        TReplPDiskRate{DefaultReplPDiskBytesPerSecondHDD, DefaultReplPDiskBytesPerSecondHDD});
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondHDD, DefaultReplPDiskBytesPerSecondHDD, std::nullopt});
     ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_SSD,
-        TReplPDiskRate{DefaultReplPDiskBytesPerSecondSSD, DefaultReplPDiskBytesPerSecondSSD});
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondSSD, DefaultReplPDiskBytesPerSecondSSD, std::nullopt});
     ReplPDiskRates.emplace(NPDisk::DEVICE_TYPE_NVME,
-        TReplPDiskRate{DefaultReplPDiskBytesPerSecondNVME, DefaultReplPDiskBytesPerSecondNVME});
+        TReplPDiskRate{DefaultReplPDiskBytesPerSecondNVME, DefaultReplPDiskBytesPerSecondNVME, std::nullopt});
 
     for (const auto& item : config.GetMediaTypeQuota()) {
         const auto it = ReplPDiskRates.find(PDiskTypeToPDiskType(item.GetType()));
@@ -482,6 +483,22 @@ void TNodeWarden::ApplyReplBrokerConfig(
         }
         if (item.HasWriteBytesPerSecond()) {
             it->second.WriteBytesPerSecond = item.GetWriteBytesPerSecond();
+        }
+        if (item.HasAdaptiveMaxReadBytesPerSecond()) {
+            it->second.AdaptiveMaxReadBytesPerSecond = item.GetAdaptiveMaxReadBytesPerSecond();
+        }
+    }
+
+    for (auto& [type, rate] : ReplPDiskRates) {
+        if (rate.AdaptiveMaxReadBytesPerSecond && (!rate.ReadBytesPerSecond ||
+                !*rate.AdaptiveMaxReadBytesPerSecond ||
+                *rate.AdaptiveMaxReadBytesPerSecond < rate.ReadBytesPerSecond)) {
+            YDB_LOG_ERROR_COMP(BS_NODE, "Ignoring invalid adaptive replication read rate maximum",
+                {"marker", "NW146"},
+                {"PDiskType", static_cast<ui32>(type)},
+                {"ReadBytesPerSecond", rate.ReadBytesPerSecond},
+                {"AdaptiveMaxReadBytesPerSecond", *rate.AdaptiveMaxReadBytesPerSecond});
+            rate.AdaptiveMaxReadBytesPerSecond.reset();
         }
     }
 
@@ -499,7 +516,10 @@ void TNodeWarden::ApplyReplBrokerConfig(
             continue;
         }
         if (pdisk.ReplPDiskReadQuoter) {
-            pdisk.ReplPDiskReadQuoter->UpdateBytesPerSecond(it->second.ReadBytesPerSecond);
+            const bool valid = pdisk.ReplRateController.Configure(it->second.ReadBytesPerSecond,
+                it->second.AdaptiveMaxReadBytesPerSecond);
+            Y_ABORT_UNLESS(valid);
+            pdisk.ReplPDiskReadQuoter->UpdateBytesPerSecond(pdisk.ReplRateController.GetCurrentRate());
         }
         if (pdisk.ReplPDiskWriteQuoter) {
             pdisk.ReplPDiskWriteQuoter->UpdateBytesPerSecond(it->second.WriteBytesPerSecond);
@@ -1432,6 +1452,29 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
 
 void TNodeWarden::Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev) {
     SendToController(std::unique_ptr<IEventBase>(ev->Release().Release()), ev->Cookie, ev->Sender);
+}
+
+void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
+    const auto *sample = ev->Get();
+    const auto it = LocalPDisks.find({LocalNodeId, sample->PDiskId});
+    if (it == LocalPDisks.end()) {
+        return;
+    }
+
+    TPDiskRecord& pdisk = it->second;
+    if (!pdisk.ReplPDiskReadQuoter) {
+        return;
+    }
+
+    const ui64 throttledMicroseconds = pdisk.ReplPDiskReadQuoter->GetThrottledMicroseconds();
+    const bool hasReplicationDemand = throttledMicroseconds > pdisk.LastReplReadThrottledMicroseconds;
+    pdisk.LastReplReadThrottledMicroseconds = throttledMicroseconds;
+
+    const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
+        sample->OnlineRtReadBytes, hasReplicationDemand);
+    if (result.RateChanged) {
+        pdisk.ReplPDiskReadQuoter->UpdateBytesPerSecond(result.CurrentRate);
+    }
 }
 
 void TNodeWarden::Handle(TEvPrivate::TEvSendDiskMetrics::TPtr&) {

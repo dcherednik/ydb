@@ -474,6 +474,9 @@ namespace NKikimr::NStorage {
         if (const auto it = ReplPDiskRates.find(category.Type()); it != ReplPDiskRates.end()) {
             record.ReplPDiskReadQuoter = std::make_shared<TReplQuoter>(it->second.ReadBytesPerSecond);
             record.ReplPDiskWriteQuoter = std::make_shared<TReplQuoter>(it->second.WriteBytesPerSecond);
+            const bool valid = record.ReplRateController.Configure(it->second.ReadBytesPerSecond,
+                it->second.AdaptiveMaxReadBytesPerSecond);
+            Y_ABORT_UNLESS(valid, "Invalid adaptive replication rate passed to StartLocalPDisk");
         }
 
         const ui32 pdiskID = pdisk.GetPDiskID();

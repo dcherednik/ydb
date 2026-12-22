@@ -2,10 +2,9 @@
 
 ## Status and scope
 
-This document proposes a deliberately simple controller that adjusts the
+This document describes a deliberately simple controller that adjusts the
 per-PDisk replication read limit from the existing `ReadOnlineRt` load
-counters. It is a design only; none of the described changes are implemented
-yet.
+counters.
 
 The controller may react with a delay of several seconds. Short periods with a
 rate that is too high or too low are acceptable. The design therefore favors a
@@ -36,7 +35,8 @@ The relevant limits have different scopes:
 
 | Limit | Scope | First-version handling |
 |---|---|---|
-| `MediaTypeQuota.ReadBytesPerSecond` | Per PDisk | Adaptive |
+| `MediaTypeQuota.ReadBytesPerSecond` | Per PDisk | Static rate and adaptive minimum |
+| `MediaTypeQuota.AdaptiveMaxReadBytesPerSecond` | Per PDisk | Optional adaptive maximum |
 | `MediaTypeQuota.WriteBytesPerSecond` | Per PDisk | Static |
 | `TotalRequestBytesPerSecond` | Per node | Static upper bound |
 | `TotalResponseBytesPerSecond` | Per node | Static upper bound |
@@ -143,7 +143,7 @@ rate until fresh data arrives.
 For each PDisk the controller stores:
 
 ```text
-MinRate <= CurrentRate <= MaxRate
+ReadBytesPerSecond <= CurrentRate <= AdaptiveMaxReadBytesPerSecond
 IncreaseEligibleWindows
 ```
 
@@ -154,17 +154,19 @@ OnlineRtBytesPerSecond =
     OnlineRtReadBytes * 1,000,000 / WindowMicroseconds
 
 AvailableReplicationRate =
-    max(0, MaxRate - OnlineRtBytesPerSecond)
+    max(0, AdaptiveMaxReadBytesPerSecond - OnlineRtBytesPerSecond)
 
 DesiredRate =
-    clamp(AvailableReplicationRate, MinRate, MaxRate)
+    clamp(AvailableReplicationRate,
+          ReadBytesPerSecond,
+          AdaptiveMaxReadBytesPerSecond)
 ```
 
 This deliberately uses a one-user-byte-to-one-replication-byte approximation.
-`MaxRate` is both the maximum replication rate on an idle PDisk and the read
-bandwidth budget shared with `ReadOnlineRt` traffic. It is not an estimate of
-all device work: writes, `HullOnlineOther`, and IOPS/seek cost are absent from
-the first version.
+`AdaptiveMaxReadBytesPerSecond` is both the maximum replication rate on an idle
+PDisk and the read bandwidth budget shared with `ReadOnlineRt` traffic. It is
+not an estimate of all device work: writes, `HullOnlineOther`, and IOPS/seek
+cost are absent from the first version.
 
 For each five-second snapshot:
 
@@ -178,7 +180,8 @@ For each five-second snapshot:
 
 This gives a fast decrease after one window of increased `ReadOnlineRt` load
 and a slow increase after about 30 seconds of lower load. An empty
-`ReadOnlineRt` window produces `DesiredRate = MaxRate`; it does not bypass the
+`ReadOnlineRt` window produces
+`DesiredRate = AdaptiveMaxReadBytesPerSecond`; it does not bypass the
 replication-demand check.
 
 The demand check is deliberately narrow: increase only when the shared quoter's
@@ -195,17 +198,18 @@ throttled-microseconds value, and `TPDiskRecord` keeps the previous value to
 obtain the five-second delta. Existing per-VDisk throttling monitoring may remain
 unchanged. This is part of NodeWarden/quoter wiring, not a second demand model.
 
-Define the additive increase step as 10% of the configured maximum:
+Define the additive increase step as 10% of the configured adaptive maximum:
 
 ```text
-IncreaseStep = max(1, ceil(MaxRate * 0.10))
+IncreaseStep = max(1, ceil(AdaptiveMaxReadBytesPerSecond * 0.10))
 ```
 
 With one increase after every six increase-eligible five-second windows, moving
-from a very small `MinRate` to `MaxRate` takes at most ten steps, or about five
-minutes. If production needs faster recovery, reduce the number of required
-increase-eligible windows; do not enlarge the percentage step, which would make
-every media type jump too aggressively near its limit.
+from a very small `ReadBytesPerSecond` to
+`AdaptiveMaxReadBytesPerSecond` takes at most ten steps, or about five minutes.
+If production needs faster recovery, reduce the number of required
+increase-eligible windows; do not enlarge the percentage step, which would
+make every media type jump too aggressively near its limit.
 
 The 10% increase ratio, five-second interval, and six increase-eligible windows
 should initially be code constants. They can become configuration only if
@@ -224,7 +228,7 @@ A rate deadband can suppress changes caused by small window-to-window load
 fluctuations:
 
 ```text
-RateDeadband = 0.05 * MaxRate
+RateDeadband = 0.05 * AdaptiveMaxReadBytesPerSecond
 
 DesiredRate < CurrentRate - RateDeadband -> decrease
 DesiredRate > CurrentRate + RateDeadband -> count an increase-eligible window
@@ -241,7 +245,8 @@ path, so add a max-filter only if measurements show that it adds value.
 
 A later controller may estimate available PDisk bandwidth from delivered
 foreground and replication throughput instead of treating configured
-`MaxRate` as the bandwidth budget. BBR-like ideas applicable here are:
+`AdaptiveMaxReadBytesPerSecond` as the bandwidth budget. BBR-like ideas
+applicable here are:
 
 - keep a windowed maximum of observed delivered bandwidth;
 - distinguish a bandwidth-limited replication flow from an application-limited
@@ -276,37 +281,39 @@ baseline.
 
 ## Rate semantics and configuration
 
-Minimal adaptive configuration per media type:
+Adaptive control extends the existing per-media quota with one optional field:
 
-```text
-AdaptiveReadRate {
-    Enabled = false
-
-    MediaType {
-        MinReadBytesPerSecond
-        MaxReadBytesPerSecond
-    }
+```protobuf
+message TMediaTypeQuota {
+    required EPDiskType Type = 1;
+    optional uint64 ReadBytesPerSecond = 2;
+    optional uint64 WriteBytesPerSecond = 3;
+    optional uint64 AdaptiveMaxReadBytesPerSecond = 4;
 }
 ```
 
 Rules:
 
-- adaptive control is disabled by default;
-- disabled mode applies the existing static `ReadBytesPerSecond` exactly as it
-  does today;
-- enabling adaptive control without explicit bounds resolves both bounds to the
-  existing static rate, so enabling it alone does not change behavior;
-- adaptive min, max, initial, and fallback rates must be greater than zero;
-- zero is invalid in adaptive configuration because `TEventsQuoter` interprets
+- absence of `AdaptiveMaxReadBytesPerSecond` disables adaptive control and
+  applies `ReadBytesPerSecond` exactly as before;
+- presence of `AdaptiveMaxReadBytesPerSecond` enables adaptive control for that
+  media type;
+- `ReadBytesPerSecond` is both the initial rate and the adaptive lower bound;
+- `AdaptiveMaxReadBytesPerSecond` is the upper bound and the bandwidth budget
+  shared with `ReadOnlineRt` traffic;
+- when adaptive control is enabled, both values must be greater than zero and
+  the maximum must not be smaller than `ReadBytesPerSecond`;
+- zero is invalid for either adaptive bound because `TEventsQuoter` interprets
   zero as unlimited;
 - subtraction is saturating, and the result is always clamped to the positive
-  `MinRate`;
-- invalid runtime adaptive configuration is rejected and the last valid
-  configuration remains active;
+  `ReadBytesPerSecond` lower bound;
+- an invalid adaptive maximum is ignored and the static
+  `ReadBytesPerSecond` behavior is retained;
 - dynconfig updates are handled synchronously by NodeWarden and clamp the
   controller's current rate to the new bounds.
 
-`MinRate` is the lowest value of the limiter, not a progress guarantee.
+`ReadBytesPerSecond` is the lowest value of the adaptive limiter, not a progress
+guarantee.
 Replication may still wait for a token, source data, network capacity, or the
 destination write path.
 
@@ -348,20 +355,19 @@ Expose per PDisk:
 - increase-eligible window count;
 - shared-quoter throttled time for the window;
 - rate increase/decrease counters;
-- reason for the last decision;
 - time since the last snapshot.
 
 ## Rollout
 
-1. Deploy counter snapshotting, controller code, and monitoring with adaptive
-   control disabled. Validate `ReadOnlineRt` sampling without calculating or
-   applying adaptive rates.
-2. Enable enforcement on a small canary set with `MaxRate` equal to the old
-   static rate. This permits real closed-loop decreases without expanding the
-   previous resource envelope.
+1. Deploy counter snapshotting, controller code, and monitoring without setting
+   `AdaptiveMaxReadBytesPerSecond`. This preserves the old static behavior.
+2. On a small canary set, set `AdaptiveMaxReadBytesPerSecond` equal to the old
+   static rate. This enables the control path without expanding the previous
+   resource envelope.
 3. Validate convergence, foreground latency, and replication completion during
    idle load, steady load, and foreground bursts.
-4. Raise `MaxRate` above the old static rate on the canary set.
+4. Raise `AdaptiveMaxReadBytesPerSecond` above the old static rate on the
+   canary set.
 5. Enable independently by media type and cluster.
 
 ## Test plan
@@ -382,7 +388,8 @@ Expose per PDisk:
 - increased `ReadOnlineRt` bytes decrease the desired rate after one window;
 - the desired rate subtracts observed `ReadOnlineRt` bytes per second and is
   clamped to positive min/max bounds;
-- the increase step is 10% of `MaxRate`, rounded upward and clamped;
+- the increase step is 10% of `AdaptiveMaxReadBytesPerSecond`, rounded upward
+  and clamped;
 - six increase-eligible windows increase the rate only when throttled time is
   nonzero, then reset the counter;
 - six increase-eligible windows without demand hold the counter and rate;
@@ -391,8 +398,8 @@ Expose per PDisk:
 - rates are clamped to positive min/max bounds;
 - missing snapshots hold the current rate;
 - config updates clamp the current rate;
-- the enabled flag defaults to false;
-- disabled mode does not change current production behavior;
+- absence of `AdaptiveMaxReadBytesPerSecond` does not change current production
+  behavior;
 - PDisk actor restart preserves controller state and current rate.
 
 ### Quoter and NodeWarden tests

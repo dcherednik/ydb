@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blobstorage_executor_pool_mapping.h"
+#include "repl_rate_controller.h"
 
 #include <ydb/library/actors/core/invoke.h>
 
@@ -109,6 +110,8 @@ namespace NKikimr::NStorage {
 
         TReplQuoter::TPtr ReplPDiskReadQuoter;
         TReplQuoter::TPtr ReplPDiskWriteQuoter;
+        TReplicationRateController ReplRateController;
+        ui64 LastReplReadThrottledMicroseconds = 0;
 
         struct TLifetimeToken {};
         const std::shared_ptr<TLifetimeToken> LifetimeToken = std::make_shared<TLifetimeToken>();
@@ -363,6 +366,7 @@ namespace NKikimr::NStorage {
         struct TReplPDiskRate {
             ui64 ReadBytesPerSecond;
             ui64 WriteBytesPerSecond;
+            std::optional<ui64> AdaptiveMaxReadBytesPerSecond;
         };
 
         ui64 ReplTotalRequestBytesPerSecond = 0;
@@ -869,6 +873,7 @@ namespace NKikimr::NStorage {
                 std::variant<std::monostate, ui64, TString> shredState = {});
 
         void Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev);
+        void Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev);
         void Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev);
         void Handle(TEvPrivate::TEvSendDiskMetrics::TPtr&);
         void Handle(TEvPrivate::TEvUpdateNodeDrives ::TPtr&);

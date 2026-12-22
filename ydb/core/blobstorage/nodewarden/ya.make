@@ -47,6 +47,8 @@ SRCS(
     node_warden_pdisk.cpp
     node_warden_pipe.cpp
     node_warden_proxy.cpp
+    repl_rate_controller.cpp
+    repl_rate_controller.h
     node_warden_resource.cpp
     node_warden_scrub.cpp
     node_warden_stat_aggr.cpp

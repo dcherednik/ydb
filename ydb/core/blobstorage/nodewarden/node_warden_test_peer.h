@@ -54,6 +54,10 @@ public:
     static const TReplQuoter::TPtr& GetReplPDiskWriteQuoter(const TNodeWarden& warden, ui32 pdiskId) {
         return warden.LocalPDisks.at(TPDiskKey(1, pdiskId)).ReplPDiskWriteQuoter;
     }
+
+    static const TReplicationRateController& GetReplRateController(const TNodeWarden& warden, ui32 pdiskId) {
+        return warden.LocalPDisks.at(TPDiskKey(1, pdiskId)).ReplRateController;
+    }
 };
 }
 

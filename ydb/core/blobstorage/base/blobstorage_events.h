@@ -17,6 +17,20 @@ namespace NKikimrBlobStorage {
 
 namespace NKikimr {
 
+    struct TEvBlobStorage::TEvReplRateSample : TEventLocal<
+            TEvBlobStorage::TEvReplRateSample,
+            TEvBlobStorage::EvReplRateSample> {
+        ui32 PDiskId;
+        ui64 WindowMicroseconds;
+        ui64 OnlineRtReadBytes;
+
+        TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 onlineRtReadBytes)
+            : PDiskId(pdiskId)
+            , WindowMicroseconds(windowMicroseconds)
+            , OnlineRtReadBytes(onlineRtReadBytes)
+        {}
+    };
+
     struct TEvBlobStorage::TEvControllerUpdateDiskStatus : TEventPB<
             TEvBlobStorage::TEvControllerUpdateDiskStatus,
             NKikimrBlobStorage::TEvControllerUpdateDiskStatus,

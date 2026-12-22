@@ -735,6 +735,7 @@ struct TEvBlobStorage {
         EvVDiskLeaderPeerReset,
         EvUpdateReplTokenPriority,
         EvYieldReplToken,
+        EvReplRateSample,
 
         EvEnd
     };
@@ -2846,6 +2847,7 @@ struct TEvBlobStorage {
     struct TEvControllerSelectGroups;
     struct TEvControllerGetGroup;
     struct TEvControllerUpdateDiskStatus;
+    struct TEvReplRateSample;
     struct TEvControllerUpdateGroupStat;
     struct TEvControllerUpdateNodeDrives;
     struct TEvControllerNodeServiceSetUpdate;

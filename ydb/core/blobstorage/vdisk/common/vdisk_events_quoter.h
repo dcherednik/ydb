@@ -1,5 +1,7 @@
 #pragma once
 
+#include "defs.h"
+
 #include <functional>
 
 namespace NKikimr {
@@ -16,6 +18,7 @@ namespace NKikimr {
         // End of last throttled interval
         TAtomicMonotonic ThrottledUntilTimestamp;
         std::atomic_uint64_t DefaultBytesPerSecond = 0;
+        std::atomic_uint64_t ThrottledMicroseconds = 0;
 
     public:
         TEventsQuoter() {
@@ -77,6 +80,10 @@ namespace NKikimr {
             return bytesRate * GetCapacity().MicroSeconds() / 1000000;
         }
 
+        ui64 GetThrottledMicroseconds() const {
+            return ThrottledMicroseconds.load(std::memory_order_relaxed);
+        }
+
         static constexpr TDuration GetCapacity() {
             return TDuration::MilliSeconds(100);
         }
@@ -88,7 +95,9 @@ namespace NKikimr {
                 const TMonotonic newThrottledUntil = Max(currentThrottledUntil, scheduledAt);
                 if (ThrottledUntilTimestamp.compare_exchange_weak(currentThrottledUntil, newThrottledUntil)) {
                     const TMonotonic start = Max(now, currentThrottledUntil);
-                    return (scheduledAt > start) ? (scheduledAt - start).MicroSeconds() : 0;
+                    const ui64 delta = (scheduledAt > start) ? (scheduledAt - start).MicroSeconds() : 0;
+                    ThrottledMicroseconds.fetch_add(delta, std::memory_order_relaxed);
+                    return delta;
                 }
             }
         }
