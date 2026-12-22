@@ -162,6 +162,7 @@ STATEFN(TNodeWarden::StateOnline) {
         hFunc(TEvBlobStorage::TEvControllerNodeServiceSetUpdate, Handle);
         hFunc(TEvBlobStorage::TEvUpdateGroupInfo, Handle);
         hFunc(TEvBlobStorage::TEvControllerUpdateDiskStatus, Handle);
+        hFunc(TEvBlobStorage::TEvReplRateSample, Handle);
         hFunc(TEvBlobStorage::TEvControllerGroupMetricsExchange, Handle);
         hFunc(TEvPrivate::TEvSendDiskMetrics, Handle);
         hFunc(TEvPrivate::TEvUpdateStats, Handle);
@@ -1308,6 +1309,39 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev)
     if (updateDiskStatus) {
         SendToController(std::move(updateDiskStatus));
     }
+}
+
+void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
+    const auto *sample = ev->Get();
+    const auto it = LocalPDisks.find({LocalNodeId, sample->PDiskId});
+    if (it == LocalPDisks.end()) {
+        return;
+    }
+
+    TPDiskRecord& pdisk = it->second;
+    if (!pdisk.ReplPDiskReadQuoter) {
+        return;
+    }
+
+    const ui64 baseRate = pdisk.ReplPDiskReadQuoter->GetDefaultBytesPerSecond();
+    if (!pdisk.ReplRateController.Configure(baseRate, pdisk.ReplAdaptiveMaxReadBytesPerSecond)) {
+        pdisk.ReplRateController.Configure(baseRate, std::nullopt);
+        pdisk.ReplPDiskReadQuoter->ClearBytesPerSecondOverride();
+        return;
+    }
+
+    if (!pdisk.ReplRateController.IsEnabled()) {
+        pdisk.ReplPDiskReadQuoter->ClearBytesPerSecondOverride();
+        return;
+    }
+
+    const ui64 throttledMicroseconds = pdisk.ReplPDiskReadQuoter->GetThrottledMicroseconds();
+    const bool hasReplicationDemand = throttledMicroseconds > pdisk.LastReplReadThrottledMicroseconds;
+    pdisk.LastReplReadThrottledMicroseconds = throttledMicroseconds;
+
+    const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
+        sample->OnlineRtReadBytes, hasReplicationDemand);
+    pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
 }
 
 void TNodeWarden::Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev) {

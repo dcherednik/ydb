@@ -18,6 +18,8 @@ namespace NKikimr {
         // End of last throttled interval
         TAtomicMonotonic ThrottledUntilTimestamp;
         TControlWrapper DefaultBytesPerSecond;
+        std::atomic_uint64_t OverrideBytesPerSecond = 0;
+        std::atomic_uint64_t ThrottledMicroseconds = 0;
 
     public:
         TEventsQuoter() {
@@ -61,6 +63,19 @@ namespace NKikimr {
             DefaultBytesPerSecond = defaultBytesPerSecond;
         }
 
+        void SetBytesPerSecondOverride(ui64 bytesPerSecond) {
+            Y_ABORT_UNLESS(bytesPerSecond);
+            OverrideBytesPerSecond.store(bytesPerSecond);
+        }
+
+        void ClearBytesPerSecondOverride() {
+            OverrideBytesPerSecond.store(0);
+        }
+
+        ui64 GetDefaultBytesPerSecond() const {
+            return static_cast<ui64>(DefaultBytesPerSecond);
+        }
+
         static void QuoteMessage(const TPtr& quoter, std::unique_ptr<IEventHandle> ev, ui64 bytes, ui64 bytesPerSecond = 0,
             ::NMonitoring::TDynamicCounters::TCounterPtr throttledCounter = {}) {
             const TMonotonic now = TActivationContext::Monotonic();
@@ -86,6 +101,10 @@ namespace NKikimr {
             return bytesRate * GetCapacity().MicroSeconds() / 1000000;
         }
 
+        ui64 GetThrottledMicroseconds() const {
+            return ThrottledMicroseconds.load(std::memory_order_relaxed);
+        }
+
         static constexpr TDuration GetCapacity() {
             return TDuration::MilliSeconds(100);
         }
@@ -97,14 +116,22 @@ namespace NKikimr {
                 const TMonotonic newThrottledUntil = Max(currentThrottledUntil, scheduledAt);
                 if (ThrottledUntilTimestamp.compare_exchange_weak(currentThrottledUntil, newThrottledUntil)) {
                     const TMonotonic start = Max(now, currentThrottledUntil);
-                    return (scheduledAt > start) ? (scheduledAt - start).MicroSeconds() : 0;
+                    const ui64 delta = (scheduledAt > start) ? (scheduledAt - start).MicroSeconds() : 0;
+                    ThrottledMicroseconds.fetch_add(delta, std::memory_order_relaxed);
+                    return delta;
                 }
             }
         }
 
     private:
         ui64 GetBytesRate(ui64 bytesPerSecond = 0) const {
-            return bytesPerSecond ? bytesPerSecond : static_cast<ui64>(DefaultBytesPerSecond);
+            if (bytesPerSecond) {
+                return bytesPerSecond;
+            }
+            if (const ui64 overrideBytesPerSecond = OverrideBytesPerSecond.load()) {
+                return overrideBytesPerSecond;
+            }
+            return GetDefaultBytesPerSecond();
         }
     };
 

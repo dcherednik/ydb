@@ -1046,6 +1046,9 @@ message TNodeWardenServiceSet {
             optional EPDiskType Type = 1;
             optional uint64 ReadBytesPerSecond = 2; // quota to be enforced on VDisk measured at VDisk/PDisk border
             optional uint64 WriteBytesPerSecond = 3; // quota for VDisk-issued PDisk writes (huge blobs and replicated SSTs)
+            // When present, enables adaptive replication read rate control in the range
+            // [ReadBytesPerSecond, AdaptiveMaxReadBytesPerSecond] for this media type.
+            optional uint64 AdaptiveMaxReadBytesPerSecond = 4;
         }
 
         optional uint64 RateBytesPerSecond = 1 [default = 10000000000]; // bytes per second, 10 GB/s

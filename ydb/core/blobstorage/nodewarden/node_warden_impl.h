@@ -1,6 +1,7 @@
 #pragma once
 
 #include "blobstorage_executor_pool_mapping.h"
+#include "repl_rate_controller.h"
 
 #include <ydb/library/actors/core/invoke.h>
 
@@ -94,6 +95,9 @@ namespace NKikimr::NStorage {
 
         TReplQuoter::TPtr ReplPDiskReadQuoter;
         TReplQuoter::TPtr ReplPDiskWriteQuoter;
+        TReplicationRateController ReplRateController;
+        std::optional<ui64> ReplAdaptiveMaxReadBytesPerSecond;
+        ui64 LastReplReadThrottledMicroseconds = 0;
 
         ui32 RefCount = 0;
         bool Temporary = false;
@@ -692,6 +696,7 @@ namespace NKikimr::NStorage {
                 std::variant<std::monostate, ui64, TString> shredState = {});
 
         void Handle(TEvBlobStorage::TEvControllerUpdateDiskStatus::TPtr ev);
+        void Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev);
         void Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev);
         void Handle(TEvPrivate::TEvSendDiskMetrics::TPtr&);
         void Handle(TEvPrivate::TEvUpdateNodeDrives ::TPtr&);

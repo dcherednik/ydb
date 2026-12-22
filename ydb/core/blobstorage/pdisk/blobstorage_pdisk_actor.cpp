@@ -79,6 +79,9 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
     TActorId NodeWhiteboardServiceId;
     TActorId NodeWardenServiceId;
 
+    TMonotonic LastReplRateSampleTimestamp;
+    ui64 LastOnlineRtReadBytes = 0;
+
     ui32 NextRestartRequestCookie = 0;
 
     THolder<IEventHandle> ControledStartResult;
@@ -247,6 +250,9 @@ public:
 
     void StartPDiskThread() {
         PDisk = new TPDisk(PCtx, Cfg, PDiskCounters);
+
+        LastReplRateSampleTimestamp = TActivationContext::Monotonic();
+        LastOnlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
 
         RealtimeFlag.RemoveSources();
         DeviceFlag.RemoveSources();
@@ -1169,6 +1175,18 @@ public:
 
     void HandleWakeup() {
         Schedule(TDuration::MilliSeconds(Cfg->StatisticsUpdateIntervalMs), new TEvents::TEvWakeup());
+
+        const TMonotonic now = TActivationContext::Monotonic();
+        const TDuration replRateWindow = now - LastReplRateSampleTimestamp;
+        if (!Cfg->MetadataOnly && replRateWindow >= TDuration::Seconds(5)) {
+            const ui64 onlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
+            if (onlineRtReadBytes >= LastOnlineRtReadBytes) {
+                Send(NodeWardenServiceId, new TEvBlobStorage::TEvReplRateSample(PCtx->PDiskId,
+                    replRateWindow.MicroSeconds(), onlineRtReadBytes - LastOnlineRtReadBytes));
+            }
+            LastOnlineRtReadBytes = onlineRtReadBytes;
+            LastReplRateSampleTimestamp = now;
+        }
 
         TCpuTimer timer;
         PDisk->Mon.UpdatePercentileTrackers();

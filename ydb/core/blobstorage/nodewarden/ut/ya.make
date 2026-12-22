@@ -19,6 +19,7 @@ SRCS(
     blobstorage_node_warden_ut.cpp
     bind_queue_ut.cpp
     distconf_ut.cpp
+    repl_rate_controller_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

@@ -395,6 +395,13 @@ namespace NKikimr::NStorage {
         }
 
         TPDiskCategory category(record.Record.GetPDiskCategory());
+        for (const auto& item : Cfg->BlobStorageConfig.GetServiceSet().GetReplBrokerConfig().GetMediaTypeQuota()) {
+            if (PDiskTypeToPDiskType(item.GetType()) == category.Type() &&
+                    item.HasAdaptiveMaxReadBytesPerSecond()) {
+                record.ReplAdaptiveMaxReadBytesPerSecond = item.GetAdaptiveMaxReadBytesPerSecond();
+                break;
+            }
+        }
         const TControlWrapper *readBytesPerSecond = nullptr;
         const TControlWrapper *writeBytesPerSecond = nullptr;
         switch (category.Type()) {
@@ -415,6 +422,14 @@ namespace NKikimr::NStorage {
         }
         if (readBytesPerSecond) {
             record.ReplPDiskReadQuoter = std::make_shared<TReplQuoter>(*readBytesPerSecond);
+            const ui64 baseRate = static_cast<ui64>(*readBytesPerSecond);
+            if (!record.ReplRateController.Configure(baseRate, record.ReplAdaptiveMaxReadBytesPerSecond)) {
+                STLOG(PRI_ERROR, BS_NODE, NW146, "ignoring invalid adaptive replication read rate maximum",
+                    (PDiskType, static_cast<ui32>(category.Type())), (ReadBytesPerSecond, baseRate),
+                    (AdaptiveMaxReadBytesPerSecond, record.ReplAdaptiveMaxReadBytesPerSecond));
+                record.ReplAdaptiveMaxReadBytesPerSecond.reset();
+                Y_ABORT_UNLESS(record.ReplRateController.Configure(baseRate, std::nullopt));
+            }
         }
         if (writeBytesPerSecond) {
             record.ReplPDiskWriteQuoter = std::make_shared<TReplQuoter>(*writeBytesPerSecond);
