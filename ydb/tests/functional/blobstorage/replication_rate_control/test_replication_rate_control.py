@@ -23,10 +23,9 @@ from ydb.tests.library.kv.helpers import create_kv_tablets_and_wait_for_start
 
 MIB = 1 << 20
 DATA_SIZE = 512 * MIB
-ADAPTIVE_DATA_SIZE = 1 << 30
-VALUE_SIZE = 512 << 10
-WRITE_LOAD_VALUE_SIZE = 480_000
-VALUES_PER_REQUEST = 8
+ADAPTIVE_DATA_SIZE = 4 << 30
+VALUE_SIZE = 4 * MIB
+WRITE_LOAD_VALUE_SIZE = 4 * MIB
 
 LOW_RATE = 2 * MIB
 HIGH_RATE = 16 * MIB
@@ -45,8 +44,7 @@ RATE_CHANGE_SAMPLE_SECONDS = 5
 logger = logging.getLogger(__name__)
 
 
-@pytest.fixture(scope="function")
-def cluster():
+def make_cluster_configurator(adaptive):
     configurator = KikimrConfigGenerator(
         erasure=Erasure.BLOCK_4_2,
         nodes=9,
@@ -59,13 +57,31 @@ def cluster():
         }],
         in_memory_pdisk_mode="HDD",
     )
-    configurator.yaml_config["blob_storage_config"]["service_set"]["repl_broker_config"] = {
-        "media_type_quota": [{
-            "type": "ROT",
-            "read_bytes_per_second": ADAPTIVE_INITIAL_RATE,
-            "adaptive_max_read_bytes_per_second": ADAPTIVE_MAX_RATE,
-        }],
-    }
+    if adaptive:
+        configurator.yaml_config["blob_storage_config"]["service_set"]["repl_broker_config"] = {
+            "media_type_quota": [{
+                "type": "ROT",
+                "read_bytes_per_second": ADAPTIVE_INITIAL_RATE,
+                "adaptive_max_read_bytes_per_second": ADAPTIVE_MAX_RATE,
+            }],
+        }
+    return configurator
+
+
+@pytest.fixture(scope="function")
+def cluster():
+    configurator = make_cluster_configurator(adaptive=False)
+    instance = KiKiMR(configurator=configurator)
+    instance.start()
+    try:
+        yield instance
+    finally:
+        instance.stop()
+
+
+@pytest.fixture(scope="function")
+def adaptive_cluster():
+    configurator = make_cluster_configurator(adaptive=True)
     instance = KiKiMR(configurator=configurator)
     instance.start()
     try:
@@ -364,7 +380,6 @@ def foreground_write_load(cluster, table_path, keys, value, workers=4):
                     partition_id=0,
                     key=keys[index % len(keys)],
                     value=value,
-                    channel=2,
                 )
                 if response.operation.status != StatusIds.SUCCESS:
                     raise AssertionError("foreground write failed: %s" % response)
@@ -404,13 +419,12 @@ def write_test_data(cluster, table_path, data_size=DATA_SIZE):
 
     value = os.urandom(VALUE_SIZE)
     keys = ["key-%06d" % index for index in range(data_size // VALUE_SIZE)]
-    for offset in range(0, len(keys), VALUES_PER_REQUEST):
-        response = cluster.kv_client.kv_writes(
+    for key in keys:
+        response = cluster.kv_client.kv_write(
             table_path,
             partition_id=0,
-            kv_pairs=[(key, value) for key in keys[offset:offset + VALUES_PER_REQUEST]],
-            # Public channel 2 is MAIN: keep the values as separate blobs.
-            channel=2,
+            key=key,
+            value=value,
         )
         assert response.operation.status == StatusIds.SUCCESS, response
     return value, keys
@@ -468,7 +482,8 @@ def test_replication_rate_control_is_applied_at_runtime(cluster):
 
 
 @pytest.mark.parametrize("load_kind", ["read", "write"])
-def test_adaptive_replication_read_rate_follows_foreground_load(cluster, load_kind):
+def test_adaptive_replication_read_rate_follows_foreground_load(adaptive_cluster, load_kind):
+    cluster = adaptive_cluster
     table_path = "/Root/adaptive-replication-rate-control"
     value, keys = write_test_data(cluster, table_path, ADAPTIVE_DATA_SIZE)
     write_load_value = os.urandom(WRITE_LOAD_VALUE_SIZE)
@@ -515,7 +530,7 @@ def test_adaptive_replication_read_rate_follows_foreground_load(cluster, load_ki
         load = fast_read_load(cluster, table_path, keys)
     else:
         initial_load_bytes = read_foreground_write_bytes(cluster, excluded_node_ids)
-        load = foreground_write_load(cluster, table_path, write_load_keys, write_load_value)
+        load = foreground_write_load(cluster, table_path, write_load_keys, write_load_value, workers=16)
 
     with load:
         if load_kind == "read":
