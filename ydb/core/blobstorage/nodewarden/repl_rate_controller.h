@@ -14,13 +14,15 @@ public:
         ui64 CurrentRate = 0;
         ui64 DesiredRate = 0;
         ui64 OnlineRtBytesPerSecond = 0;
+        ui64 ForegroundWriteBytesPerSecond = 0;
         ui32 IncreaseEligibleWindows = 0;
         bool RateChanged = false;
     };
 
     bool Configure(ui64 baseRate, std::optional<ui64> adaptiveMaxRate) noexcept;
 
-    TResult Update(ui64 windowMicroseconds, ui64 onlineRtReadBytes, bool hasReplicationDemand) noexcept;
+    TResult Update(ui64 windowMicroseconds, ui64 onlineRtReadBytes, ui64 foregroundWriteBytes,
+        bool hasReplicationDemand) noexcept;
 
     bool IsEnabled() const noexcept {
         return AdaptiveMaxRate.has_value();

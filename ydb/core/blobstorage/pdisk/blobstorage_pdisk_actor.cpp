@@ -83,6 +83,7 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
 
     TMonotonic LastReplRateSampleTimestamp;
     ui64 LastOnlineRtReadBytes = 0;
+    ui64 LastForegroundWriteBytes = 0;
 
     ui32 NextRestartRequestCookie = 0;
 
@@ -255,6 +256,8 @@ public:
 
         LastReplRateSampleTimestamp = TActivationContext::Monotonic();
         LastOnlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
+        LastForegroundWriteBytes = static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
+            + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
 
         RealtimeFlag.RemoveSources();
         DeviceFlag.RemoveSources();
@@ -1285,11 +1288,16 @@ public:
         const TDuration replRateWindow = now - LastReplRateSampleTimestamp;
         if (!Cfg->MetadataOnly && replRateWindow >= TDuration::Seconds(5)) {
             const ui64 onlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
-            if (onlineRtReadBytes >= LastOnlineRtReadBytes) {
+            const ui64 foregroundWriteBytes =
+                static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
+                + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
+            if (onlineRtReadBytes >= LastOnlineRtReadBytes && foregroundWriteBytes >= LastForegroundWriteBytes) {
                 Send(NodeWardenServiceId, new TEvBlobStorage::TEvReplRateSample(PCtx->PDiskId,
-                    replRateWindow.MicroSeconds(), onlineRtReadBytes - LastOnlineRtReadBytes));
+                    replRateWindow.MicroSeconds(), onlineRtReadBytes - LastOnlineRtReadBytes,
+                    foregroundWriteBytes - LastForegroundWriteBytes));
             }
             LastOnlineRtReadBytes = onlineRtReadBytes;
+            LastForegroundWriteBytes = foregroundWriteBytes;
             LastReplRateSampleTimestamp = now;
         }
 
