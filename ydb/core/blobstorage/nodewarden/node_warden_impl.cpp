@@ -1340,7 +1340,7 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     pdisk.LastReplReadThrottledMicroseconds = throttledMicroseconds;
 
     const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
-        sample->OnlineRtReadBytes, hasReplicationDemand);
+        sample->OnlineRtReadBytes, sample->ForegroundWriteBytes, hasReplicationDemand);
     pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
 }
 

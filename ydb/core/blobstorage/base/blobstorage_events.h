@@ -22,11 +22,14 @@ namespace NKikimr {
         ui32 PDiskId;
         ui64 WindowMicroseconds;
         ui64 OnlineRtReadBytes;
+        ui64 ForegroundWriteBytes;
 
-        TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 onlineRtReadBytes)
+        TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 onlineRtReadBytes,
+                ui64 foregroundWriteBytes)
             : PDiskId(pdiskId)
             , WindowMicroseconds(windowMicroseconds)
             , OnlineRtReadBytes(onlineRtReadBytes)
+            , ForegroundWriteBytes(foregroundWriteBytes)
         {}
     };
 

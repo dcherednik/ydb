@@ -137,6 +137,7 @@ class KikimrConfigGenerator(object):
             use_log_files=True,
             grpc_ssl_enable=False,
             use_in_memory_pdisks=True,
+            in_memory_pdisk_mode=None,
             enable_pqcd=True,
             enable_metering=False,
             enable_audit_log=False,
@@ -242,6 +243,9 @@ class KikimrConfigGenerator(object):
         self.n_to_select = n_to_select
         self.state_storage_rings = state_storage_rings
         self.__use_in_memory_pdisks = _use_in_memory_pdisks_var(pdisk_store_path, use_in_memory_pdisks)
+        if in_memory_pdisk_mode not in (None, "HDD", "SSD", "NVME"):
+            raise ValueError("Unsupported in-memory PDisk mode: %s" % in_memory_pdisk_mode)
+        self.__in_memory_pdisk_mode = in_memory_pdisk_mode
         self.__pdisks_directory = os.getenv('YDB_PDISKS_DIRECTORY')
         self.static_erasure = erasure
         self.domain_name = domain_name
@@ -881,6 +885,8 @@ class KikimrConfigGenerator(object):
                 if self.__use_in_memory_pdisks:
                     pdisk_size_gb = disk_size / (1024 * 1024 * 1024)
                     pdisk_path = "SectorMap:%d:%d" % (pdisk_id, pdisk_size_gb)
+                    if self.__in_memory_pdisk_mode:
+                        pdisk_path += ":%s" % self.__in_memory_pdisk_mode
                 elif self.__pdisks_directory:
                     pdisk_path = os.path.join(self.__pdisks_directory, str(pdisk_id))
                 else:

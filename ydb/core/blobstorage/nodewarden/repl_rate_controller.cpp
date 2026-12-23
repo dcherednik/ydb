@@ -29,7 +29,7 @@ bool TReplicationRateController::Configure(ui64 baseRate, std::optional<ui64> ad
 }
 
 TReplicationRateController::TResult TReplicationRateController::Update(ui64 windowMicroseconds,
-        ui64 onlineRtReadBytes, bool hasReplicationDemand) noexcept {
+        ui64 onlineRtReadBytes, ui64 foregroundWriteBytes, bool hasReplicationDemand) noexcept {
     TResult result;
     result.CurrentRate = CurrentRate;
     result.DesiredRate = CurrentRate;
@@ -43,8 +43,13 @@ TReplicationRateController::TResult TReplicationRateController::Update(ui64 wind
     }
 
     result.OnlineRtBytesPerSecond = CalculateBytesPerSecond(onlineRtReadBytes, windowMicroseconds);
-    const ui64 availableRate = result.OnlineRtBytesPerSecond < *AdaptiveMaxRate
-        ? *AdaptiveMaxRate - result.OnlineRtBytesPerSecond
+    result.ForegroundWriteBytesPerSecond = CalculateBytesPerSecond(foregroundWriteBytes, windowMicroseconds);
+    ui64 availableRate = *AdaptiveMaxRate;
+    availableRate = result.OnlineRtBytesPerSecond < availableRate
+        ? availableRate - result.OnlineRtBytesPerSecond
+        : 0;
+    availableRate = result.ForegroundWriteBytesPerSecond < availableRate
+        ? availableRate - result.ForegroundWriteBytesPerSecond
         : 0;
     result.DesiredRate = std::clamp(availableRate, BaseRate, *AdaptiveMaxRate);
 

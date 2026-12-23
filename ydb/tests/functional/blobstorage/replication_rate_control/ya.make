@@ -7,7 +7,7 @@ TEST_SRCS(
 )
 
 SIZE(MEDIUM)
-REQUIREMENTS(ram:20 cpu:2)
+REQUIREMENTS(ram:25 cpu:2)
 
 PEERDIR(
     ydb/tests/library

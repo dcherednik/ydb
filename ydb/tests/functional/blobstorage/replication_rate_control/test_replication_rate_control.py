@@ -4,7 +4,9 @@
 import json
 import logging
 import os
+import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -21,7 +23,10 @@ from ydb.tests.library.kv.helpers import create_kv_tablets_and_wait_for_start
 
 MIB = 1 << 20
 DATA_SIZE = 512 * MIB
-VALUE_SIZE = 4 * MIB
+ADAPTIVE_DATA_SIZE = 1 << 30
+VALUE_SIZE = 512 << 10
+WRITE_LOAD_VALUE_SIZE = 480_000
+VALUES_PER_REQUEST = 8
 
 LOW_RATE = 2 * MIB
 HIGH_RATE = 16 * MIB
@@ -29,7 +34,13 @@ LOW_RATE_WINDOW_SECONDS = 5
 HIGH_RATE_WINDOW_SECONDS = 2
 
 REPL_RATE_CONTROL = "VDiskControls.ReplTotalRequestBytesPerSecond"
+REPL_PDISK_READ_RATE_CONTROL = "VDiskControls.ReplPDiskReadBytesPerSecondHDD"
 REPL_BYTES_COUNTER = "ReplVGetBytesReceived"
+ADAPTIVE_INITIAL_RATE = 4 * MIB
+ADAPTIVE_MIN_RATE = MIB // 16
+ADAPTIVE_MAX_RATE = ADAPTIVE_INITIAL_RATE
+FINISH_RATE = 32 * MIB
+RATE_CHANGE_SAMPLE_SECONDS = 5
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +57,15 @@ def cluster():
             "pdisk_user_kind": 0,
             "num_groups": 1,
         }],
+        in_memory_pdisk_mode="HDD",
     )
+    configurator.yaml_config["blob_storage_config"]["service_set"]["repl_broker_config"] = {
+        "media_type_quota": [{
+            "type": "ROT",
+            "read_bytes_per_second": ADAPTIVE_INITIAL_RATE,
+            "adaptive_max_read_bytes_per_second": ADAPTIVE_MAX_RATE,
+        }],
+    }
     instance = KiKiMR(configurator=configurator)
     instance.start()
     try:
@@ -155,6 +174,12 @@ def set_icb(node, name, value):
     assert expected_input in body, "ICB did not apply {}={}".format(name, value)
 
 
+def set_icb_on_running_nodes(cluster, name, value):
+    for node in cluster.nodes.values():
+        if node.is_alive():
+            set_icb(node, name, value)
+
+
 def read_counter(node, sensor_name):
     url = "http://{}:{}/counters/json".format(node.host, node.mon_port)
     with urlopen(url, timeout=30) as response:
@@ -175,6 +200,31 @@ def read_repl_counters(node):
         for sensor in counters.get("sensors", [])
         if sensor.get("labels", {}).get("sensor", "").startswith("Repl")
     }
+
+
+def read_pdisk_request_bytes(cluster, request_names, excluded_node_ids=()):
+    total = 0
+    for node_id, node in cluster.nodes.items():
+        if node_id in excluded_node_ids:
+            continue
+        url = "http://{}:{}/counters/counters=pdisks/json".format(node.host, node.mon_port)
+        with urlopen(url, timeout=30) as response:
+            counters = json.load(response)
+        total += sum(
+            sensor.get("value", 0)
+            for sensor in counters.get("sensors", [])
+            if sensor.get("labels", {}).get("req") in request_names
+            and sensor.get("labels", {}).get("sensor") == "Bytes"
+        )
+    return total
+
+
+def read_online_rt_bytes(cluster, excluded_node_ids=()):
+    return read_pdisk_request_bytes(cluster, {"ReadOnlineRt"}, excluded_node_ids)
+
+
+def read_foreground_write_bytes(cluster, excluded_node_ids=()):
+    return read_pdisk_request_bytes(cluster, {"WriteLog", "WriteHugeUser"}, excluded_node_ids)
 
 
 def wait_for_counter_increase(node, sensor_name, initial_value, timeout=30):
@@ -219,7 +269,128 @@ def wait_for_rate_above(node, sensor_name, threshold, timeout=30):
     )
 
 
-def write_test_data(cluster, table_path):
+def wait_for_rate_below(node, sensor_name, threshold, timeout=45):
+    deadline = time.monotonic() + timeout
+    consecutive_samples = 0
+    last_rate = None
+    while time.monotonic() < deadline:
+        initial_time = time.monotonic()
+        initial_value = read_counter(node, sensor_name)
+        time.sleep(RATE_CHANGE_SAMPLE_SECONDS)
+        elapsed = time.monotonic() - initial_time
+        final_value = read_counter(node, sensor_name)
+        last_rate = (final_value - initial_value) / elapsed
+        if 0 < last_rate <= threshold:
+            consecutive_samples += 1
+            if consecutive_samples == 2:
+                return last_rate
+        else:
+            consecutive_samples = 0
+    raise TimeoutError(
+        "Counter %s did not stay below %.2f MiB/s within %s seconds; last rate %.2f MiB/s"
+        % (sensor_name, threshold / MIB, timeout, (last_rate or 0) / MIB)
+    )
+
+
+def wait_for_online_rt_load(cluster, initial_value, excluded_node_ids=(), timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = read_online_rt_bytes(cluster, excluded_node_ids)
+        if value > initial_value:
+            return value
+        time.sleep(1)
+    raise TimeoutError("ReadOnlineRt.Bytes did not increase under foreground load")
+
+
+def wait_for_foreground_write_load(cluster, initial_value, excluded_node_ids=(), timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = read_foreground_write_bytes(cluster, excluded_node_ids)
+        if value > initial_value:
+            return value
+        time.sleep(1)
+    raise TimeoutError("WriteLog.Bytes and WriteHugeUser.Bytes did not increase under foreground load")
+
+
+@contextmanager
+def fast_read_load(cluster, table_path, keys, workers=4):
+    stop = threading.Event()
+    errors = []
+
+    def run(worker_index):
+        index = worker_index
+        try:
+            while not stop.is_set():
+                response = cluster.kv_client.kv_read(
+                    table_path,
+                    partition_id=0,
+                    key=keys[index % len(keys)],
+                )
+                if response.operation.status != StatusIds.SUCCESS:
+                    raise AssertionError("foreground read failed: %s" % response)
+                index += workers
+        except Exception as error:  # propagate worker failures to the test thread
+            errors.append(error)
+            stop.set()
+
+    threads = [
+        threading.Thread(target=run, args=(index,), name="fast-read-load-%d" % index)
+        for index in range(workers)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not [thread.name for thread in threads if thread.is_alive()], "FastRead workers did not stop"
+        if errors:
+            raise errors[0]
+
+
+@contextmanager
+def foreground_write_load(cluster, table_path, keys, value, workers=4):
+    stop = threading.Event()
+    errors = []
+
+    def run(worker_index):
+        index = worker_index
+        try:
+            while not stop.is_set():
+                response = cluster.kv_client.kv_write(
+                    table_path,
+                    partition_id=0,
+                    key=keys[index % len(keys)],
+                    value=value,
+                    channel=2,
+                )
+                if response.operation.status != StatusIds.SUCCESS:
+                    raise AssertionError("foreground write failed: %s" % response)
+                index += workers
+        except Exception as error:  # propagate worker failures to the test thread
+            errors.append(error)
+            stop.set()
+
+    threads = [
+        threading.Thread(target=run, args=(index,), name="foreground-write-load-%d" % index)
+        for index in range(workers)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert not [thread.name for thread in threads if thread.is_alive()], "Foreground write workers did not stop"
+        if errors:
+            raise errors[0]
+
+
+def write_test_data(cluster, table_path, data_size=DATA_SIZE):
     node = cluster.nodes[1]
     swagger = SwaggerClient(node.host, node.mon_port)
     create_kv_tablets_and_wait_for_start(
@@ -232,13 +403,14 @@ def write_test_data(cluster, table_path):
     )
 
     value = os.urandom(VALUE_SIZE)
-    keys = ["key-%06d" % index for index in range(DATA_SIZE // VALUE_SIZE)]
-    for key in keys:
-        response = cluster.kv_client.kv_write(
+    keys = ["key-%06d" % index for index in range(data_size // VALUE_SIZE)]
+    for offset in range(0, len(keys), VALUES_PER_REQUEST):
+        response = cluster.kv_client.kv_writes(
             table_path,
             partition_id=0,
-            key=key,
-            value=value,
+            kv_pairs=[(key, value) for key in keys[offset:offset + VALUES_PER_REQUEST]],
+            # Public channel 2 is MAIN: keep the values as separate blobs.
+            channel=2,
         )
         assert response.operation.status == StatusIds.SUCCESS, response
     return value, keys
@@ -293,3 +465,100 @@ def test_replication_rate_control_is_applied_at_runtime(cluster):
         response = cluster.kv_client.kv_read(table_path, partition_id=0, key=key)
         assert response.operation.status == StatusIds.SUCCESS, response
         assert value in response.operation.result.value
+
+
+@pytest.mark.parametrize("load_kind", ["read", "write"])
+def test_adaptive_replication_read_rate_follows_foreground_load(cluster, load_kind):
+    table_path = "/Root/adaptive-replication-rate-control"
+    value, keys = write_test_data(cluster, table_path, ADAPTIVE_DATA_SIZE)
+    write_load_value = os.urandom(WRITE_LOAD_VALUE_SIZE)
+    write_load_keys = ["write-load-%03d" % index for index in range(64)]
+
+    control_node = cluster.nodes[1]
+    group_vdisks = get_initial_vdisks(cluster)
+    source_vdisk = max(
+        (item for item in group_vdisks if item.VSlotId.NodeId != control_node.node_id),
+        key=lambda item: item.AllocatedSize,
+    )
+    target_pdisk = find_target_pdisk(cluster, group_vdisks)
+    target_node = cluster.nodes[target_pdisk[0]]
+
+    initial_repl_bytes = read_counter(target_node, REPL_BYTES_COUNTER)
+    reassign_vdisk(cluster, source_vdisk, target_pdisk)
+
+    def is_target_vdisk(item, ready):
+        return (
+            item.GroupId == source_vdisk.GroupId
+            and (item.VSlotId.NodeId, item.VSlotId.PDiskId) == target_pdisk
+            and item.Ready == ready
+        )
+
+    wait_for_vdisk(cluster, lambda item: is_target_vdisk(item, False), "reassigned and replicating")
+    # Reassignment leaves the old VDisk as a donor. Stop it so that recovery
+    # reads come from the remaining group PDisks where foreground load runs.
+    stopped_donor_node_id = source_vdisk.VSlotId.NodeId
+    cluster.nodes[stopped_donor_node_id].stop()
+    wait_for_counter_increase(target_node, REPL_BYTES_COUNTER, initial_repl_bytes)
+    high_rate = measure_rate(target_node, REPL_BYTES_COUNTER, 5)
+    assert high_rate >= ADAPTIVE_INITIAL_RATE, (
+        "initial aggregate replication rate %.2f MiB/s is unexpectedly low"
+        % (high_rate / MIB)
+    )
+
+    # The adaptive maximum comes from startup config in stream-nb-25-3. ICB
+    # remains the runtime source of the minimum/static rate.
+    set_icb_on_running_nodes(cluster, REPL_PDISK_READ_RATE_CONTROL, ADAPTIVE_MIN_RATE)
+
+    excluded_node_ids = {stopped_donor_node_id}
+    if load_kind == "read":
+        initial_load_bytes = read_online_rt_bytes(cluster, excluded_node_ids)
+        load = fast_read_load(cluster, table_path, keys)
+    else:
+        initial_load_bytes = read_foreground_write_bytes(cluster, excluded_node_ids)
+        load = foreground_write_load(cluster, table_path, write_load_keys, write_load_value)
+
+    with load:
+        if load_kind == "read":
+            wait_for_online_rt_load(cluster, initial_load_bytes, excluded_node_ids)
+        else:
+            wait_for_foreground_write_load(cluster, initial_load_bytes, excluded_node_ids)
+        low_rate = wait_for_rate_below(target_node, REPL_BYTES_COUNTER, high_rate * 0.25)
+
+    # Removing foreground contention is not enough to recover immediately:
+    # the controller requires six good five-second windows.
+    held_rate = measure_rate(target_node, REPL_BYTES_COUNTER, 10)
+    assert held_rate < high_rate * 0.8, (
+        "replication rate recovered before the increase window elapsed: "
+        "high %.2f MiB/s, loaded %.2f MiB/s, held %.2f MiB/s"
+        % (high_rate / MIB, low_rate / MIB, held_rate / MIB)
+    )
+    recovered_rate = wait_for_rate_above(
+        target_node,
+        REPL_BYTES_COUNTER,
+        held_rate * 1.3,
+        timeout=50,
+    )
+    logger.info(
+        "Adaptive replication rates under %s load: high %.2f MiB/s, loaded %.2f MiB/s, "
+        "held %.2f MiB/s, recovered %.2f MiB/s",
+        load_kind,
+        high_rate / MIB,
+        low_rate / MIB,
+        held_rate / MIB,
+        recovered_rate / MIB,
+    )
+
+    # A minimum above AdaptiveMaxReadBytesPerSecond makes the adaptive range
+    # invalid, so the branch-specific ICB fallback applies this static rate.
+    set_icb_on_running_nodes(cluster, REPL_PDISK_READ_RATE_CONTROL, FINISH_RATE)
+    wait_for_vdisk(cluster, lambda item: is_target_vdisk(item, True), "fully replicated and ready")
+
+    for key in (keys[0], keys[-1]):
+        response = cluster.kv_client.kv_read(table_path, partition_id=0, key=key)
+        assert response.operation.status == StatusIds.SUCCESS, response
+        assert value in response.operation.result.value
+
+    if load_kind == "write":
+        response = cluster.kv_client.kv_read(table_path, partition_id=0, key=write_load_keys[0])
+        assert response.operation.status == StatusIds.SUCCESS, response
+        assert write_load_value in response.operation.result.value
