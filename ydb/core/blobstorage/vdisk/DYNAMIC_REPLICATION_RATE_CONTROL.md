@@ -372,7 +372,8 @@ quoter test; no backlog model is required for the first version.
 Expose per PDisk:
 
 - enabled state;
-- current and calculated rate;
+- current allowed read rate as the `ReplPDiskReadRateBytesPerSecond` gauge;
+- calculated rate;
 - configured min and max rates;
 - `ReadOnlineRt` byte delta for the window;
 - calculated `ReadOnlineRt` bytes per second;

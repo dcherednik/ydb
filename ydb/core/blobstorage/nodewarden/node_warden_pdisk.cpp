@@ -422,6 +422,10 @@ namespace NKikimr::NStorage {
         }
         if (readBytesPerSecond) {
             record.ReplPDiskReadQuoter = std::make_shared<TReplQuoter>(*readBytesPerSecond);
+            record.ReplPDiskReadRateBytesPerSecond = GetServiceCounters(AppData()->Counters, "pdisks")
+                ->GetSubgroup("pdisk", Sprintf("%09" PRIu32, pdisk.GetPDiskID()))
+                ->GetSubgroup("media", to_lower(category.TypeStrShort()))
+                ->GetCounter("ReplPDiskReadRateBytesPerSecond", false);
             const ui64 baseRate = static_cast<ui64>(*readBytesPerSecond);
             if (!record.ReplRateController.Configure(baseRate, record.ReplAdaptiveMaxReadBytesPerSecond)) {
                 STLOG(PRI_ERROR, BS_NODE, NW146, "ignoring invalid adaptive replication read rate maximum",
@@ -430,6 +434,7 @@ namespace NKikimr::NStorage {
                 record.ReplAdaptiveMaxReadBytesPerSecond.reset();
                 Y_ABORT_UNLESS(record.ReplRateController.Configure(baseRate, std::nullopt));
             }
+            record.ReplPDiskReadRateBytesPerSecond->Set(record.ReplRateController.GetCurrentRate());
         }
         if (writeBytesPerSecond) {
             record.ReplPDiskWriteQuoter = std::make_shared<TReplQuoter>(*writeBytesPerSecond);
@@ -486,6 +491,9 @@ namespace NKikimr::NStorage {
             for (auto it = cookies.begin(); it != cookies.end(); ) {
                 const auto& [cookie, generation] = *it++;
                 ProcessShredStatus(cookie, generation, "pdisk has been restarted");
+            }
+            if (it->second.ReplPDiskReadRateBytesPerSecond) {
+                it->second.ReplPDiskReadRateBytesPerSecond->Set(0);
             }
             LocalPDisks.erase(it);
             PDiskRestartInFlight.erase(pdiskId);

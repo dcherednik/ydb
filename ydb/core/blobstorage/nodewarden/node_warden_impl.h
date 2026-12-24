@@ -95,6 +95,7 @@ namespace NKikimr::NStorage {
 
         TReplQuoter::TPtr ReplPDiskReadQuoter;
         TReplQuoter::TPtr ReplPDiskWriteQuoter;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadRateBytesPerSecond;
         TReplicationRateController ReplRateController;
         std::optional<ui64> ReplAdaptiveMaxReadBytesPerSecond;
         ui64 LastReplReadThrottledMicroseconds = 0;

@@ -1327,11 +1327,17 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     if (!pdisk.ReplRateController.Configure(baseRate, pdisk.ReplAdaptiveMaxReadBytesPerSecond)) {
         pdisk.ReplRateController.Configure(baseRate, std::nullopt);
         pdisk.ReplPDiskReadQuoter->ClearBytesPerSecondOverride();
+        if (pdisk.ReplPDiskReadRateBytesPerSecond) {
+            pdisk.ReplPDiskReadRateBytesPerSecond->Set(baseRate);
+        }
         return;
     }
 
     if (!pdisk.ReplRateController.IsEnabled()) {
         pdisk.ReplPDiskReadQuoter->ClearBytesPerSecondOverride();
+        if (pdisk.ReplPDiskReadRateBytesPerSecond) {
+            pdisk.ReplPDiskReadRateBytesPerSecond->Set(baseRate);
+        }
         return;
     }
 
@@ -1342,6 +1348,9 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
         sample->OnlineRtReadBytes, sample->ForegroundWriteBytes, hasReplicationDemand);
     pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
+    if (pdisk.ReplPDiskReadRateBytesPerSecond) {
+        pdisk.ReplPDiskReadRateBytesPerSecond->Set(result.CurrentRate);
+    }
 }
 
 void TNodeWarden::Handle(TEvBlobStorage::TEvControllerGroupMetricsExchange::TPtr ev) {
