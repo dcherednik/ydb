@@ -1324,7 +1324,8 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     }
 
     const ui64 baseRate = pdisk.ReplPDiskReadQuoter->GetDefaultBytesPerSecond();
-    if (!pdisk.ReplRateController.Configure(baseRate, pdisk.ReplAdaptiveMaxReadBytesPerSecond)) {
+    if (!pdisk.ReplRateController.Configure(baseRate, pdisk.ReplAdaptiveMaxReadBytesPerSecond,
+            pdisk.ReplMaxUserLatencyOnReplicationMs)) {
         pdisk.ReplRateController.Configure(baseRate, std::nullopt);
         pdisk.ReplPDiskReadQuoter->ClearBytesPerSecondOverride();
         if (pdisk.ReplPDiskReadRateBytesPerSecond) {
@@ -1345,8 +1346,11 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     const bool hasReplicationDemand = throttledMicroseconds > pdisk.LastReplReadThrottledMicroseconds;
     pdisk.LastReplReadThrottledMicroseconds = throttledMicroseconds;
 
-    const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
-        sample->OnlineRtReadBytes, sample->ForegroundWriteBytes, hasReplicationDemand);
+    const auto result = pdisk.ReplRateController.IsLatencyControlEnabled()
+        ? pdisk.ReplRateController.UpdateLatency(sample->WindowMicroseconds, sample->UserLatencyMs,
+            sample->UserLatencySamples, sample->DeviceStalled, hasReplicationDemand)
+        : pdisk.ReplRateController.Update(sample->WindowMicroseconds,
+            sample->OnlineRtReadBytes, sample->ForegroundWriteBytes, hasReplicationDemand);
     pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
     if (pdisk.ReplPDiskReadRateBytesPerSecond) {
         pdisk.ReplPDiskReadRateBytesPerSecond->Set(result.CurrentRate);

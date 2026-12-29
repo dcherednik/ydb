@@ -396,9 +396,13 @@ namespace NKikimr::NStorage {
 
         TPDiskCategory category(record.Record.GetPDiskCategory());
         for (const auto& item : Cfg->BlobStorageConfig.GetServiceSet().GetReplBrokerConfig().GetMediaTypeQuota()) {
-            if (PDiskTypeToPDiskType(item.GetType()) == category.Type() &&
-                    item.HasAdaptiveMaxReadBytesPerSecond()) {
-                record.ReplAdaptiveMaxReadBytesPerSecond = item.GetAdaptiveMaxReadBytesPerSecond();
+            if (PDiskTypeToPDiskType(item.GetType()) == category.Type()) {
+                if (item.HasAdaptiveMaxReadBytesPerSecond()) {
+                    record.ReplAdaptiveMaxReadBytesPerSecond = item.GetAdaptiveMaxReadBytesPerSecond();
+                }
+                if (item.HasMaxUserLatencyOnReplicationMs()) {
+                    record.ReplMaxUserLatencyOnReplicationMs = item.GetMaxUserLatencyOnReplicationMs();
+                }
                 break;
             }
         }
@@ -427,11 +431,14 @@ namespace NKikimr::NStorage {
                 ->GetSubgroup("media", to_lower(category.TypeStrShort()))
                 ->GetCounter("ReplPDiskReadRateBytesPerSecond", false);
             const ui64 baseRate = static_cast<ui64>(*readBytesPerSecond);
-            if (!record.ReplRateController.Configure(baseRate, record.ReplAdaptiveMaxReadBytesPerSecond)) {
+            if (!record.ReplRateController.Configure(baseRate, record.ReplAdaptiveMaxReadBytesPerSecond,
+                    record.ReplMaxUserLatencyOnReplicationMs)) {
                 STLOG(PRI_ERROR, BS_NODE, NW146, "ignoring invalid adaptive replication read rate maximum",
                     (PDiskType, static_cast<ui32>(category.Type())), (ReadBytesPerSecond, baseRate),
-                    (AdaptiveMaxReadBytesPerSecond, record.ReplAdaptiveMaxReadBytesPerSecond));
+                    (AdaptiveMaxReadBytesPerSecond, record.ReplAdaptiveMaxReadBytesPerSecond),
+                    (MaxUserLatencyOnReplicationMs, record.ReplMaxUserLatencyOnReplicationMs));
                 record.ReplAdaptiveMaxReadBytesPerSecond.reset();
+                record.ReplMaxUserLatencyOnReplicationMs.reset();
                 Y_ABORT_UNLESS(record.ReplRateController.Configure(baseRate, std::nullopt));
             }
             record.ReplPDiskReadRateBytesPerSecond->Set(record.ReplRateController.GetCurrentRate());

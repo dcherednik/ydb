@@ -73,6 +73,10 @@ public:
         auto h = NMonitoring::ExplicitHistogram(GetCommonLatencyHistBounds(deviceType));
         Histo = counters->GetNamedHistogram("sensor", histName, std::move(h));
     }
+
+    NMonitoring::IHistogramSnapshotPtr Snapshot() const {
+        return Histo ? Histo->Snapshot() : nullptr;
+    }
 };
 
 class TBytesHistogram : public TBaseHistogram {

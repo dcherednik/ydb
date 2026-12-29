@@ -98,6 +98,7 @@ namespace NKikimr::NStorage {
         ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadRateBytesPerSecond;
         TReplicationRateController ReplRateController;
         std::optional<ui64> ReplAdaptiveMaxReadBytesPerSecond;
+        std::optional<ui64> ReplMaxUserLatencyOnReplicationMs;
         ui64 LastReplReadThrottledMicroseconds = 0;
 
         ui32 RefCount = 0;

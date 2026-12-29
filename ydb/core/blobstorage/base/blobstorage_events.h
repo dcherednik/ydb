@@ -23,13 +23,20 @@ namespace NKikimr {
         ui64 WindowMicroseconds;
         ui64 OnlineRtReadBytes;
         ui64 ForegroundWriteBytes;
+        ui64 UserLatencyMs;
+        ui64 UserLatencySamples;
+        bool DeviceStalled;
 
         TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 onlineRtReadBytes,
-                ui64 foregroundWriteBytes)
+                ui64 foregroundWriteBytes, ui64 userLatencyMs, ui64 userLatencySamples,
+                bool deviceStalled)
             : PDiskId(pdiskId)
             , WindowMicroseconds(windowMicroseconds)
             , OnlineRtReadBytes(onlineRtReadBytes)
             , ForegroundWriteBytes(foregroundWriteBytes)
+            , UserLatencyMs(userLatencyMs)
+            , UserLatencySamples(userLatencySamples)
+            , DeviceStalled(deviceStalled)
         {}
     };
 

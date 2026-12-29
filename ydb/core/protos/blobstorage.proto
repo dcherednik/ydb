@@ -1049,6 +1049,10 @@ message TNodeWardenServiceSet {
             // When present, enables adaptive replication read rate control in the range
             // [ReadBytesPerSecond, AdaptiveMaxReadBytesPerSecond] for this media type.
             optional uint64 AdaptiveMaxReadBytesPerSecond = 4;
+            // When present together with AdaptiveMaxReadBytesPerSecond, switches adaptive control
+            // to user-latency feedback. Reaching this p90 PDisk latency resets replication to
+            // ReadBytesPerSecond.
+            optional uint64 MaxUserLatencyOnReplicationMs = 5;
         }
 
         optional uint64 RateBytesPerSecond = 1 [default = 10000000000]; // bytes per second, 10 GB/s

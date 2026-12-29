@@ -139,12 +139,126 @@ Y_UNIT_TEST_SUITE(TReplicationRateControllerTest) {
         UNIT_ASSERT(!controller.IsEnabled());
     }
 
+    Y_UNIT_TEST(LatencyGradientDecreasesByProportionalRateSteps) {
+        TReplicationRateController controller;
+        UNIT_ASSERT(controller.Configure(100, 1'000, 1'000));
+
+        // Raise the rate to 500 without foreground samples, clearing each settling window.
+        for (ui32 step = 0; step < 4; ++step) {
+            for (ui32 i = 0; i < TReplicationRateController::IncreaseWindowCount; ++i) {
+                controller.UpdateLatency(5'000'000, 0, 0, false, true);
+            }
+            controller.UpdateLatency(5'000'000, 0, 0, false, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(controller.GetCurrentRate(), 500);
+
+        controller.UpdateLatency(5'000'000, 100, 1, false, true); // establish the reference
+        auto result = controller.UpdateLatency(5'000'000, 125, 1, false, true);
+        UNIT_ASSERT_DOUBLES_EQUAL(result.UserLatencyGradient, 0.25, 1e-9);
+        UNIT_ASSERT_VALUES_EQUAL(result.BackSteps, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 400);
+
+        result = controller.UpdateLatency(5'000'000, 100, 1, false, true); // settling window and new reference
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 400);
+        result = controller.UpdateLatency(5'000'000, 150, 1, false, true);
+        UNIT_ASSERT_DOUBLES_EQUAL(result.UserLatencyGradient, 0.5, 1e-9);
+        UNIT_ASSERT_VALUES_EQUAL(result.BackSteps, 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 200);
+    }
+
+    Y_UNIT_TEST(TenPercentLatencyIncreaseIsInsideDeadband) {
+        TReplicationRateController controller;
+        UNIT_ASSERT(controller.Configure(100, 300, 1'000));
+
+        controller.UpdateLatency(5'000'000, 100, 1, false, true);
+        const auto result = controller.UpdateLatency(5'000'000, 110, 1, false, true);
+
+        UNIT_ASSERT_DOUBLES_EQUAL(result.UserLatencyGradient, 0.1, 1e-9);
+        UNIT_ASSERT_VALUES_EQUAL(result.BackSteps, 0);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 100);
+        UNIT_ASSERT_VALUES_EQUAL(result.IncreaseEligibleWindows, 1);
+    }
+
+    Y_UNIT_TEST(MaximumLatencyResetsRateAndGrowthWindow) {
+        TReplicationRateController controller;
+        UNIT_ASSERT(controller.Configure(100, 1'000, 500));
+
+        for (ui32 step = 0; step < 2; ++step) {
+            for (ui32 i = 0; i < TReplicationRateController::IncreaseWindowCount; ++i) {
+                controller.UpdateLatency(5'000'000, 0, 0, false, true);
+            }
+            controller.UpdateLatency(5'000'000, 0, 0, false, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(controller.GetCurrentRate(), 300);
+
+        auto result = controller.UpdateLatency(5'000'000, 500, 1, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 100);
+        UNIT_ASSERT_VALUES_EQUAL(result.IncreaseEligibleWindows, 0);
+
+        // Stable overload at the minimum must never accumulate permission to grow.
+        for (ui32 i = 0; i < 10; ++i) {
+            result = controller.UpdateLatency(5'000'000, 500, 1, false, true);
+            UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 100);
+            UNIT_ASSERT_VALUES_EQUAL(result.IncreaseEligibleWindows, 0);
+        }
+
+        // Once latency is below the limit, the regular probing cycle starts again.
+        for (ui32 i = 0; i < TReplicationRateController::IncreaseWindowCount; ++i) {
+            result = controller.UpdateLatency(5'000'000, 400, 1, false, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 200);
+
+        // The first unsafe step is allowed, then the absolute guard returns to the minimum.
+        result = controller.UpdateLatency(5'000'000, 500, 1, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 100);
+        UNIT_ASSERT_VALUES_EQUAL(result.IncreaseEligibleWindows, 0);
+    }
+
+    Y_UNIT_TEST(DeviceStallPreventsGrowthWithoutLatencySamples) {
+        TReplicationRateController controller;
+        UNIT_ASSERT(controller.Configure(100, 300, 500));
+
+        for (ui32 i = 0; i < 10; ++i) {
+            const auto result = controller.UpdateLatency(5'000'000, 0, 0, true, true);
+            UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 100);
+            UNIT_ASSERT_VALUES_EQUAL(result.IncreaseEligibleWindows, 0);
+        }
+
+        TReplicationRateController::TResult result;
+        for (ui32 i = 0; i < TReplicationRateController::IncreaseWindowCount; ++i) {
+            result = controller.UpdateLatency(5'000'000, 0, 0, false, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 130);
+    }
+
+    Y_UNIT_TEST(ProportionalDecreaseDoesNotOverflowAtMaximumRate) {
+        TReplicationRateController controller;
+        UNIT_ASSERT(controller.Configure(1, std::numeric_limits<ui64>::max(),
+            std::numeric_limits<ui64>::max()));
+
+        for (ui32 step = 0; step < 10; ++step) {
+            for (ui32 i = 0; i < TReplicationRateController::IncreaseWindowCount; ++i) {
+                controller.UpdateLatency(5'000'000, 0, 0, false, true);
+            }
+            controller.UpdateLatency(5'000'000, 0, 0, false, true);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(controller.GetCurrentRate(), std::numeric_limits<ui64>::max());
+
+        controller.UpdateLatency(5'000'000, 1, 1, false, true);
+        const auto result = controller.UpdateLatency(5'000'000,
+            std::numeric_limits<ui64>::max() - 1, 1, false, true);
+        UNIT_ASSERT_VALUES_EQUAL(result.CurrentRate, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.BackSteps, 10);
+    }
+
     Y_UNIT_TEST(RejectsInvalidAdaptiveRange) {
         TReplicationRateController controller;
         UNIT_ASSERT(controller.Configure(100, 300));
         UNIT_ASSERT(!controller.Configure(0, 300));
         UNIT_ASSERT(!controller.Configure(100, 0));
         UNIT_ASSERT(!controller.Configure(100, 99));
+        UNIT_ASSERT(!controller.Configure(100, std::nullopt, 500));
+        UNIT_ASSERT(!controller.Configure(100, 300, 0));
         UNIT_ASSERT_VALUES_EQUAL(controller.GetBaseRate(), 100);
         UNIT_ASSERT_VALUES_EQUAL(controller.GetAdaptiveMaxRate().value(), 300);
     }

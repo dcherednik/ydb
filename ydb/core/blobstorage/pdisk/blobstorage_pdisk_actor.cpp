@@ -34,6 +34,11 @@
 #include <util/system/sanitizers.h>
 #include <util/generic/variant.h>
 
+#include <array>
+#include <cmath>
+#include <limits>
+#include <optional>
+
 namespace NKikimr {
 namespace NPDisk {
 
@@ -82,6 +87,8 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
     TMonotonic LastReplRateSampleTimestamp;
     ui64 LastOnlineRtReadBytes = 0;
     ui64 LastForegroundWriteBytes = 0;
+    ui64 LastReplRateDeviceLandings = 0;
+    TVector<ui64> LastReplUserLatencyBuckets;
 
     ui32 NextRestartRequestCookie = 0;
 
@@ -249,6 +256,73 @@ public:
         StartPDiskThread();
     }
 
+    struct TReplUserLatencySample {
+        ui64 LatencyMs = 0;
+        ui64 Samples = 0;
+    };
+
+    std::optional<TReplUserLatencySample> SnapshotReplUserLatency() {
+        const std::array snapshots{
+            PDisk->Mon.GetResponseHullOnlineRt.Snapshot(),
+            PDisk->Mon.LogResponseTime.Snapshot(),
+            PDisk->Mon.WriteResponseHullHugeUser.Snapshot(),
+        };
+        if (!snapshots.front()) {
+            return std::nullopt;
+        }
+
+        TVector<ui64> current(snapshots.front()->Count(), 0);
+        for (const auto& snapshot : snapshots) {
+            if (!snapshot || snapshot->Count() != current.size()) {
+                LastReplUserLatencyBuckets.clear();
+                return std::nullopt;
+            }
+            for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                current[i] += snapshot->Value(i);
+            }
+        }
+
+        if (LastReplUserLatencyBuckets.empty()) {
+            LastReplUserLatencyBuckets = std::move(current);
+            return std::nullopt;
+        }
+        if (LastReplUserLatencyBuckets.size() != current.size()) {
+            LastReplUserLatencyBuckets = std::move(current);
+            return std::nullopt;
+        }
+
+        TReplUserLatencySample result;
+        TVector<ui64> delta(current.size());
+        for (ui32 i = 0; i < current.size(); ++i) {
+            if (current[i] < LastReplUserLatencyBuckets[i]) {
+                LastReplUserLatencyBuckets = std::move(current);
+                return std::nullopt;
+            }
+            delta[i] = current[i] - LastReplUserLatencyBuckets[i];
+            result.Samples += delta[i];
+        }
+        LastReplUserLatencyBuckets = std::move(current);
+
+        if (!result.Samples) {
+            return result;
+        }
+
+        const ui64 rank = result.Samples - result.Samples / 10; // nearest-rank p90
+        ui64 cumulative = 0;
+        for (ui32 i = 0; i < delta.size(); ++i) {
+            cumulative += delta[i];
+            if (cumulative >= rank) {
+                const double upperBound = snapshots.front()->UpperBound(i);
+                result.LatencyMs = !std::isfinite(upperBound)
+                    || upperBound >= static_cast<double>(std::numeric_limits<ui64>::max())
+                    ? std::numeric_limits<ui64>::max()
+                    : static_cast<ui64>(std::ceil(upperBound));
+                break;
+            }
+        }
+        return result;
+    }
+
     void StartPDiskThread() {
         PDisk = new TPDisk(PCtx, Cfg, PDiskCounters);
 
@@ -256,6 +330,8 @@ public:
         LastOnlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
         LastForegroundWriteBytes = static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
             + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
+        LastReplRateDeviceLandings = *PDisk->Mon.DeviceLandings;
+        SnapshotReplUserLatency();
 
         RealtimeFlag.RemoveSources();
         DeviceFlag.RemoveSources();
@@ -1186,13 +1262,24 @@ public:
             const ui64 foregroundWriteBytes =
                 static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
                 + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
-            if (onlineRtReadBytes >= LastOnlineRtReadBytes && foregroundWriteBytes >= LastForegroundWriteBytes) {
+            const ui64 deviceTakeoffs = *PDisk->Mon.DeviceTakeoffs;
+            const ui64 deviceLandings = *PDisk->Mon.DeviceLandings;
+            const auto userLatency = SnapshotReplUserLatency();
+            if (userLatency && onlineRtReadBytes >= LastOnlineRtReadBytes
+                    && foregroundWriteBytes >= LastForegroundWriteBytes) {
+                // An empty latency sample normally means an idle foreground path and permits a
+                // cautious increase. Do not interpret it as idle when the device completed no
+                // outstanding I/O during the whole observation window.
+                const bool deviceStalled = deviceTakeoffs != deviceLandings
+                    && deviceLandings == LastReplRateDeviceLandings;
                 Send(NodeWardenServiceId, new TEvBlobStorage::TEvReplRateSample(PCtx->PDiskId,
                     replRateWindow.MicroSeconds(), onlineRtReadBytes - LastOnlineRtReadBytes,
-                    foregroundWriteBytes - LastForegroundWriteBytes));
+                    foregroundWriteBytes - LastForegroundWriteBytes, userLatency->LatencyMs,
+                    userLatency->Samples, deviceStalled));
             }
             LastOnlineRtReadBytes = onlineRtReadBytes;
             LastForegroundWriteBytes = foregroundWriteBytes;
+            LastReplRateDeviceLandings = deviceLandings;
             LastReplRateSampleTimestamp = now;
         }
 

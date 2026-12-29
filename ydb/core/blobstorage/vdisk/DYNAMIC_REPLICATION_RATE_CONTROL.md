@@ -1,471 +1,338 @@
-# Dynamic Replication Rate Control Design
+# Dynamic Replication Read Rate Control
 
-## Status and scope
+## Goal and scope
 
-This document describes a deliberately simple controller that adjusts the
-per-PDisk replication read limit from existing latency-sensitive read and
-foreground write load counters.
+Replication should use spare PDisk bandwidth without causing persistent latency
+degradation for user traffic. The controller changes only the existing shared
+per-PDisk replication read quoter. It does not change replication tokens, the
+PDisk scheduler, network limits, write quotas, or the replication state
+machine.
 
-The controller may react with a delay of several seconds. Short periods with a
-rate that is too high or too low are acceptable. The design therefore favors a
-small implementation and predictable failure behavior over exact attribution
-of every background request.
+The control loop is deliberately slow and simple. A temporary rate overshoot,
+undershoot, or a one-step oscillation around the configured latency limit is
+acceptable. Avoiding a self-sustaining overload and retaining a strictly
+positive replication limit are the safety requirements.
 
-The first version is load-based rather than latency-based. It reserves device
-bandwidth according to offered `ReadOnlineRt`, `WriteLog`, and `WriteHugeUser`
-bytes and uses existing latency monitoring to validate the policy during
-canary rollout.
+## Existing limits
 
-The first version must:
+NodeWarden owns one replication read quoter and one replication write quoter
+for every local PDisk. All VDisks on that PDisk share these objects.
 
-- preserve current behavior while disabled;
-- protect latency-sensitive `FastRead` and `Discover` traffic;
-- protect foreground log and huge-user writes;
-- use otherwise idle PDisk bandwidth for replication;
-- operate independently for each PDisk;
-- keep every adaptive rate strictly positive because rate zero means unlimited;
-- avoid changes to the PDisk scheduler and replication state machine.
-
-## Current behavior
-
-NodeWarden creates one replication read quoter and one replication write quoter
-for every local PDisk. All local VDisks on that PDisk share those objects. The
-static read rate can already be changed at runtime through the existing
-`VDiskControls.ReplPDiskReadBytesPerSecond*` ICB controls.
-
-The relevant limits have different scopes:
-
-| Limit | Scope | First-version handling |
+| Limit | Scope | Adaptive controller |
 |---|---|---|
-| `MediaTypeQuota.ReadBytesPerSecond` | Per PDisk | Static rate and adaptive minimum |
-| `MediaTypeQuota.AdaptiveMaxReadBytesPerSecond` | Per PDisk | Optional adaptive maximum |
-| `MediaTypeQuota.WriteBytesPerSecond` | Per PDisk | Static |
-| `TotalRequestBytesPerSecond` | Per node | Static upper bound |
-| `TotalResponseBytesPerSecond` | Per node | Static upper bound |
-| `MaxInFlightReadBytes` | Per node | Unchanged |
-| Replication token | Per destination PDisk | Unchanged |
-| Balancing reads | Share the replication read quoter | Follow the same adaptive rate |
+| `MediaTypeQuota.ReadBytesPerSecond` | PDisk | Initial rate and minimum |
+| `MediaTypeQuota.AdaptiveMaxReadBytesPerSecond` | PDisk | Optional maximum |
+| `MediaTypeQuota.WriteBytesPerSecond` | PDisk | Unchanged |
+| `TotalRequestBytesPerSecond` | Node | Unchanged |
+| `TotalResponseBytesPerSecond` | Node | Unchanged |
+| `MaxInFlightReadBytes` | Node | Unchanged |
+| Replication token | Destination PDisk | Unchanged |
 
-DSProxy `FastRead` and `Discover` requests map to
-`NPriRead::HullOnlineRt`. PDisk already accounts them in the existing
-`ReadOnlineRt` counters: `Requests`, `Bytes`, and `Results`.
+Balancing reads share the replication read quoter and therefore receive the
+same limit.
 
-PDisk accounts log writes in `WriteLog` and large `TabletLog`/`UserData`
-writes in `WriteHugeUser`. The first version treats their request-byte deltas
-as foreground write load. It deliberately excludes `WriteHugeAsync`,
-`WriteFresh`, `WriteComp`, and `WriteSyncLog`; in particular, replication SST
-writes use `WriteComp` and must not feed back into the replication read
-controller.
+The existing ICB controls remain the runtime source of the static/minimum
+read rate. The adaptive result is stored as a separate quoter override and is
+never written back to ICB.
 
-Regular replication VGets use `AsyncRead`, which maps to
-`NPriRead::HullOnlineOther` and is accounted in `ReadOnlineOther`. Therefore
-replication does not pollute `ReadOnlineRt`; the first version needs no new
-request marker or foreground-load metric. Foreground `AsyncRead` is not
-protected by the first version.
+## Configuration and compatibility
 
-## Components
+Adaptive control extends the existing per-media quota:
 
-The implementation consists of three parts:
+```protobuf
+message TMediaTypeQuota {
+    optional EPDiskType Type = 1;
+    optional uint64 ReadBytesPerSecond = 2;
+    optional uint64 WriteBytesPerSecond = 3;
+    optional uint64 AdaptiveMaxReadBytesPerSecond = 4;
+    optional uint64 MaxUserLatencyOnReplicationMs = 5;
+}
+```
 
-1. snapshot five-second deltas of the existing PDisk `ReadOnlineRt`,
-   `WriteLog`, and `WriteHugeUser` counters;
-2. keep a plain controller class in each `TPDiskRecord`;
-3. update the existing shared read quoter from NodeWarden.
+The fields select one of three modes:
+
+1. Without `AdaptiveMaxReadBytesPerSecond`, the read limit is static. This is
+   the original behavior.
+2. With `AdaptiveMaxReadBytesPerSecond`, but without
+   `MaxUserLatencyOnReplicationMs`, the existing foreground-bandwidth feedback
+   algorithm is used.
+3. With both optional fields, the latency-gradient algorithm described below
+   is used.
+
+This makes adding the latency controller backward compatible: existing
+configurations and configurations using the first adaptive controller retain
+their behavior.
+
+For either adaptive mode:
 
 ```text
-FastRead / Discover -> HullOnlineRt -> existing ReadOnlineRt counters
-                                               |
-foreground writes -> WriteLog + WriteHugeUser -+
-                                               |
-                                     delta every 5 s
-                                               |
-                                               v
-                                NodeWarden::TPDiskRecord
-                             TReplicationRateController
-                                               |
-                                               v
-                          ReplPDiskReadQuoter adaptive override
+0 < ReadBytesPerSecond <= CurrentRate <= AdaptiveMaxReadBytesPerSecond
 ```
 
-No separate controller actor, actor ID, generation, or lifecycle protocol is
-needed.
+Both bounds must be positive. Zero is invalid because `TEventsQuoter`
+interprets a zero byte rate as unlimited. The maximum user latency must also be
+positive. Invalid adaptive settings are ignored and NodeWarden retains the
+static `ReadBytesPerSecond` behavior.
 
-## PDisk load snapshot
+`ReadBytesPerSecond` is a limiter value, not a progress guarantee. Replication
+can still wait for a token, source data, the network, or the destination write
+path.
 
-`ReadOnlineRt`, `WriteLog`, and `WriteHugeUser` are existing
-`TPDiskMon::TIoCounters` groups. PDisk increments their `Requests` and `Bytes`
-counters when a request arrives and increments `Results` when it completes.
-The controller reuses only the existing `Bytes` counters; it does not add a
-second metric or inspect individual request sizes.
+## User-latency signal
 
-The primary input is the combined `Bytes` delta. Large reads and writes
-naturally contribute more bytes, so they reduce the replication budget without
-a size cutoff or latency normalization. Existing `Requests` and `Results`
-monitoring remains unchanged and is not duplicated in the controller sample.
+The latency controller protects these existing PDisk response-time
+histograms:
 
-Balancing uses `HullLow`, and regular replication uses `HullOnlineOther`, so
-neither contributes to `ReadOnlineRt` while both remain subject to their
-existing scheduling and throttling rules.
+- `GetResponseHullOnlineRt` for `FastRead` and `Discover`;
+- `LogResponseTime` for `PutTabletLog`;
+- `WriteResponseHullHugeUser` for large `TabletLog` and `PutUserData` writes.
 
-### Publication
+PDisk takes cumulative snapshots of the three existing histograms. Every five
+seconds it subtracts the previous bucket values, pools the interval buckets,
+and calculates one nearest-rank p90 value in milliseconds. No new request
+latency instrumentation is introduced.
 
-The PDisk actor wakeup follows `StatisticsUpdateIntervalMs`, which defaults to
-one second. PDisk, not NodeWarden, owns the five-second observation interval. It
-stores the monotonic time of the previous rate snapshot and, on each wakeup,
-checks whether at least five seconds have elapsed. Only then does it read the
-cumulative `ReadOnlineRt.Bytes`, `WriteLog.Bytes`, and `WriteHugeUser.Bytes`
-counters and publish their deltas from the previous snapshot:
+Regular replication reads use `HullOnlineOther`, and replicated SST writes use
+`HullComp`, so neither enters this signal. `LogResponseTime` may contain a small
+amount of internal log traffic; this conservative contamination is accepted.
+
+Pooling means the signal is the p90 of all protected requests, not the maximum
+of three independent class percentiles. This intentionally keeps the first
+implementation and its configuration small.
+
+### Sampling and transport
+
+The PDisk actor wakes with `StatisticsUpdateIntervalMs`, normally every second.
+PDisk itself waits until at least five seconds have elapsed before taking the
+next histogram delta; NodeWarden must not combine one-second percentiles.
+
+The local `TEvReplRateSample` sent to the NodeWarden service contains:
 
 ```cpp
-struct TReplicationRateSample {
-    ui32 PDiskId;
-    ui64 WindowMicroseconds;
-    ui64 OnlineRtReadBytes;
-    ui64 ForegroundWriteBytes;
-};
+ui32 PDiskId;
+ui64 WindowMicroseconds;
+ui64 OnlineRtReadBytes;
+ui64 ForegroundWriteBytes;
+ui64 UserLatencyMs;
+ui64 UserLatencySamples;
+bool DeviceStalled;
 ```
 
-Send the snapshot to the existing NodeWarden service ID as a small local
-`TEvReplRateSample`. This keeps it separate from the protobuf-backed
-`TEvControllerUpdateDiskStatus`, which continues to be sent on every PDisk
-wakeup. No new monitoring counter and no new cluster protocol are required.
+The byte fields are retained for the original bandwidth-feedback mode. The
+latency mode uses the latency value, sample count, and stall flag. This is a
+local actor event; it is not serialized or sent between nodes and adds no
+cluster wire-compatibility requirement.
 
-The snapshot must not reset the monitoring counter. It stores the previous
-value and calculates a monotonically increasing counter delta. Counter wrap or
-a value smaller than the stored value starts a new baseline and produces no
-decision for that window.
+Histogram reset, counter reset, or PDisk actor restart establishes a new
+baseline and produces no decision from the incomplete interval. The controller
+and quoter live in `TPDiskRecord`, so their current rate survives a PDisk actor
+restart.
 
-## Controller placement and state
-
-`TPDiskRecord` owns a plain `TReplicationRateController` object next to
-`ReplPDiskReadQuoter`. This placement has useful properties:
-
-- the class is deterministic and easy to unit test;
-- NodeWarden already receives PDisk metrics and runtime configuration;
-- NodeWarden remains the only quoter writer;
-- `TPDiskRecord`, the quoter, current rate, and controller state survive a PDisk
-  actor restart;
-- a restarted PDisk establishes a new counter baseline and produces no rate
-  decision from the incomplete first window.
-
-No action is taken when a snapshot is missing. The controller holds its current
-rate until fresh data arrives.
-
-## Control algorithm
+## Latency-gradient controller
 
 For each PDisk the controller stores:
 
 ```text
-ReadBytesPerSecond <= CurrentRate <= AdaptiveMaxReadBytesPerSecond
+CurrentRate
+LatencyReference
 IncreaseEligibleWindows
+SettlingWindows
 ```
 
-For every valid snapshot, calculate the observed foreground load rates:
+The increase step is ten percent of the configured maximum, rounded upward:
 
 ```text
-OnlineRtBytesPerSecond =
-    OnlineRtReadBytes * 1,000,000 / WindowMicroseconds
-
-ForegroundWriteBytesPerSecond =
-    ForegroundWriteBytes * 1,000,000 / WindowMicroseconds
-
-AvailableReplicationRate =
-    max(0, AdaptiveMaxReadBytesPerSecond
-        - OnlineRtBytesPerSecond
-        - ForegroundWriteBytesPerSecond)
-
-DesiredRate =
-    clamp(AvailableReplicationRate,
-          ReadBytesPerSecond,
-          AdaptiveMaxReadBytesPerSecond)
+RateStep = ceil(AdaptiveMaxReadBytesPerSecond / 10)
 ```
 
-This deliberately uses a one-foreground-byte-to-one-replication-byte
-approximation. `AdaptiveMaxReadBytesPerSecond` is both the maximum replication
-rate on an idle PDisk and the device bandwidth budget shared with
-`ReadOnlineRt`, `WriteLog`, and `WriteHugeUser` traffic. It is not an estimate
-of all device work: background writes, `HullOnlineOther`, and IOPS/seek cost
-are absent from the first version.
-
-For each five-second snapshot:
-
-1. If `DesiredRate < CurrentRate`, decrease immediately to `DesiredRate` and
-   reset `IncreaseEligibleWindows`.
-2. If `DesiredRate > CurrentRate`, increment `IncreaseEligibleWindows`, capped
-   at six. After six consecutive windows and only when the shared read quoter
-   reported nonzero throttled time, increase by one bounded step toward
-   `DesiredRate` and reset the counter.
-3. If the rates are equal, reset `IncreaseEligibleWindows` and hold the rate.
-
-This gives a fast decrease after one window of increased foreground read or
-write load and a slow increase after about 30 seconds of lower load. A window
-with no foreground reads or writes produces
-`DesiredRate = AdaptiveMaxReadBytesPerSecond`; it does not bypass the
-replication-demand check.
-
-The demand check is deliberately narrow: increase only when the shared quoter's
-throttled time for the five-second window is greater than zero. Do not infer
-demand from throughput or token state.
-
-The demand gate prevents low or absent foreground load from raising the limit
-when replication has no work or is blocked elsewhere. It must not be removed
-as redundant.
-
-Reuse the merged throttled-time calculation already performed by
-`TEventsQuoter`. The shared per-PDisk quoter should expose a cumulative
-throttled-microseconds value, and `TPDiskRecord` keeps the previous value to
-obtain the five-second delta. Existing per-VDisk throttling monitoring may remain
-unchanged. This is part of NodeWarden/quoter wiring, not a second demand model.
-
-Define the additive increase step as 10% of the configured adaptive maximum:
+The latency gradient compares consecutive usable windows:
 
 ```text
-IncreaseStep = max(1, ceil(AdaptiveMaxReadBytesPerSecond * 0.10))
+Gradient = (CurrentLatency - LatencyReference)
+           / max(LatencyReference, 1 ms)
 ```
 
-With one increase after every six increase-eligible five-second windows, moving
-from a very small `ReadBytesPerSecond` to
-`AdaptiveMaxReadBytesPerSecond` takes at most ten steps, or about five minutes.
-If production needs faster recovery, reduce the number of required
-increase-eligible windows; do not enlarge the percentage step, which would
-make every media type jump too aggressively near its limit.
+The fixed five-second interval makes an additional division by elapsed time
+unnecessary. The value is a relative window-to-window slope rather than a
+physical derivative in milliseconds per second.
 
-The 10% increase ratio, five-second interval, and six increase-eligible windows
-should initially be code constants. They can become configuration only if
-production data shows that tuning is necessary.
+### Absolute latency guard
 
-## Future control improvements
-
-The first version intentionally does not implement the following mechanisms.
-Consider them only if disabled-mode telemetry, canary enforcement, or production
-data shows oscillation, systematic underutilization, or weak correlation
-between `ReadOnlineRt.Bytes` and `GetFast` latency.
-
-### Stabilization around the desired rate
-
-A rate deadband can suppress changes caused by small window-to-window load
-fluctuations:
+First, for every nonempty window:
 
 ```text
-RateDeadband = 0.05 * AdaptiveMaxReadBytesPerSecond
-
-DesiredRate < CurrentRate - RateDeadband -> decrease
-DesiredRate > CurrentRate + RateDeadband -> count an increase-eligible window
-otherwise                               -> hold
+if CurrentLatency >= MaxUserLatencyOnReplicationMs:
+    CurrentRate = ReadBytesPerSecond
+    IncreaseEligibleWindows = 0
 ```
 
-Another option is a short max-filter over two or three `ReadOnlineRt` windows.
-It prevents a temporary reduction in the observed foreground rate from being
-treated as immediately available bandwidth. The existing requirement for six
-increase-eligible windows already provides similar protection on the increase
-path, so add a max-filter only if measurements show that it adds value.
+This check is unconditional, including during a settling window and when the
+rate is already at the minimum. It recovers from a missed rising edge and from
+a stable high-latency plateau.
 
-### BBR-inspired bandwidth estimation
+No separate saturated state or hysteresis is needed:
 
-A later controller may estimate available PDisk bandwidth from delivered
-foreground and replication throughput instead of treating configured
-`AdaptiveMaxReadBytesPerSecond` as the bandwidth budget. BBR-like ideas
-applicable here are:
+- if user traffic alone exceeds the limit at the minimum rate, every window
+  resets the growth counter and the rate cannot increase;
+- if the minimum is safe but the first increase step reaches the limit, the
+  controller alternates by at most one step. This small sawtooth is accepted.
 
-- keep a windowed maximum of observed delivered bandwidth;
-- distinguish a bandwidth-limited replication flow from an application-limited
-  one; the existing nonzero quoter-throttled-time check already serves this
-  purpose approximately;
-- pace replication through the existing read quoter.
+### Proportional decrease
 
-Do not add BBR gain cycling or deliberate bandwidth probes by default. Such
-probes intentionally overshoot the estimated capacity and may periodically
-hurt `GetFast` latency. A complete BBR analogue would also require actual
-delivered replication throughput and control of in-flight replication bytes,
-which are outside the first-version scope.
-
-### Vegas-inspired latency guard
-
-If `ReadOnlineRt.Bytes` does not protect `GetFast` latency sufficiently, add a
-secondary guard based on existing `HullOnlineRt` latency monitoring:
+A relative increase of up to ten percent is treated as noise and permits the
+normal increase path. Above that deadband, the controller moves back one or
+more rate steps:
 
 ```text
-QueueDelayEstimate = CurrentOnlineRtLatency - BaseOnlineRtLatency
+Deadband = 0.10
+GradientPerBackStep = 0.25
 
-QueueDelayEstimate > HighThreshold -> decrease
-QueueDelayEstimate < LowThreshold  -> allow increase
-otherwise                          -> hold
+if Gradient > Deadband:
+    BackSteps = max(1, ceil((Gradient - Deadband)
+                            / GradientPerBackStep))
+    CurrentRate = max(ReadBytesPerSecond,
+                      CurrentRate - BackSteps * RateStep)
+    IncreaseEligibleWindows = 0
 ```
 
-Reuse the existing `GetResponseHullOnlineRt` histogram rather than introduce a
-new request class or monitoring metric. Before enforcement, define how to
-derive interval values from the cumulative histogram and validate the effects
-of request size, media type, sparse traffic, and an outdated minimum-latency
-baseline.
+Examples:
 
-## Rate semantics and configuration
+| Gradient | Decision |
+|---:|---|
+| `0.00` | Increase remains eligible |
+| `0.10` | Increase remains eligible |
+| `0.25` | Move back one step |
+| `0.50` | Move back two steps |
 
-Adaptive control extends the existing per-media quota with one optional field:
+The decrease is bounded by the configured minimum and cannot underflow.
 
-```protobuf
-message TMediaTypeQuota {
-    required EPDiskType Type = 1;
-    optional uint64 ReadBytesPerSecond = 2;
-    optional uint64 WriteBytesPerSecond = 3;
-    optional uint64 AdaptiveMaxReadBytesPerSecond = 4;
-}
+### Slow increase
+
+For a nonempty window whose gradient is at most the deadband, or an empty
+window on a healthy device, increment `IncreaseEligibleWindows`. After six
+eligible windows, increase by one bounded `RateStep`, but only if the shared
+replication read quoter accumulated nonzero throttled time:
+
+```text
+if IncreaseEligibleWindows == 6 and HasReplicationDemand:
+    CurrentRate = min(AdaptiveMaxReadBytesPerSecond,
+                      CurrentRate + RateStep)
+    IncreaseEligibleWindows = 0
 ```
 
-Rules:
+The demand check prevents an idle PDisk from raising the rate when there is no
+active replication, or when replication is blocked somewhere other than the
+read quoter. It must not be removed merely because an empty healthy interval is
+increase-eligible.
 
-- absence of `AdaptiveMaxReadBytesPerSecond` disables adaptive control and
-  applies `ReadBytesPerSecond` exactly as before;
-- presence of `AdaptiveMaxReadBytesPerSecond` enables adaptive control for that
-  media type;
-- `ReadBytesPerSecond` is both the initial rate and the adaptive lower bound;
-- `AdaptiveMaxReadBytesPerSecond` is the upper bound and the bandwidth budget
-  shared with `ReadOnlineRt`, `WriteLog`, and `WriteHugeUser` traffic;
-- when adaptive control is enabled, both values must be greater than zero and
-  the maximum must not be smaller than `ReadBytesPerSecond`;
-- zero is invalid for either adaptive bound because `TEventsQuoter` interprets
-  zero as unlimited;
-- subtraction is saturating, and the result is always clamped to the positive
-  `ReadBytesPerSecond` lower bound;
-- an invalid adaptive maximum is ignored and the static
-  `ReadBytesPerSecond` behavior is retained;
-- `AdaptiveMaxReadBytesPerSecond` is read from the startup BlobStorage config;
-- the existing per-media ICB read-rate control remains the runtime source of
-  the lower/static rate and clamps the controller on the next sample;
-- if an ICB value makes the adaptive range invalid, NodeWarden clears the
-  adaptive override and retains the static ICB behavior.
+At one increase per six five-second windows, reaching the maximum takes at most
+ten steps, or roughly five minutes. If production needs faster probing, reduce
+the number of eligible windows rather than enlarge the step.
 
-`ReadBytesPerSecond` is the lowest value of the adaptive limiter, not a progress
-guarantee.
-Replication may still wait for a token, source data, network capacity, or the
-destination write path.
+### Settling after a rate change
 
-The quoter keeps the shared ICB control as its static default and a separate
-per-PDisk adaptive override. The controller never writes its result back into
-the shared ICB control, so one PDisk cannot change another PDisk's base rate.
+After an actual increase or decrease, one subsequent window is ignored for the
+gradient calculation. This prevents the response to the rate change from being
+immediately interpreted as a new independent trend. The absolute latency guard
+still runs during this window.
 
-## Accepted approximations
+### Empty samples and a stalled device
 
-The first version deliberately accepts:
+No completed protected request means there is no latency percentile. An empty
+window on a healthy device is considered increase-eligible; the demand gate
+still prevents an increase without throttled replication.
 
-- only `FastRead` and `Discover` (`HullOnlineRt`) being protected;
-- foreground `AsyncRead` (`HullOnlineOther`) being absent from the signal;
-- bytes being used as an approximation of device cost, without accounting for
-  HDD seek rate or request size distribution;
-- background writes and foreground `AsyncBlob` writes being absent from the
-  control signal;
-- `WriteLog` containing some internal metadata writes in addition to
-  foreground payload;
-- already scheduled quoter events retaining the previous rate;
-- a five-second empty period after PDisk restart;
-- temporary over- or under-throttling while the controller converges.
+A device may instead have outstanding I/O but complete nothing during the
+whole window. PDisk marks this condition when device takeoffs and landings are
+unequal and the landing count has not advanced since the previous sample. In
+that case the controller holds the current rate, clears the increase counter,
+and drops the old latency reference. This rule is important because a stalled
+device otherwise looks like an idle device to a completion-based histogram.
 
-Existing `LogResponseTime` and `WriteResponseHullHugeUser` monitoring can be
-compared with replication rate during canary rollout. No write-latency fields
-are added to the new snapshot.
+## Original bandwidth-feedback mode
 
-Already scheduled events are not rescheduled by
-the quoter's adaptive override. Measure the resulting delay in a focused
-quoter test; no backlog model is required for the first version.
+When the adaptive maximum is present but the maximum user latency is absent,
+the existing controller is unchanged. It derives foreground byte rates from
+`ReadOnlineRt`, `WriteLog`, and `WriteHugeUser` deltas:
+
+```text
+DesiredRate = clamp(
+    AdaptiveMaxReadBytesPerSecond
+        - OnlineRtReadBytesPerSecond
+        - ForegroundWriteBytesPerSecond,
+    ReadBytesPerSecond,
+    AdaptiveMaxReadBytesPerSecond)
+```
+
+It decreases immediately toward `DesiredRate` and uses the same six-window,
+quoter-demand-gated additive increase. Keeping this mode avoids changing the
+meaning of an already deployed adaptive configuration.
+
+## Component ownership
+
+```text
+PDisk monitoring histograms
+        |
+        | five-second local sample
+        v
+NodeWarden::TPDiskRecord
+  TReplicationRateController
+        |
+        | adaptive override
+        v
+shared ReplPDiskReadQuoter
+        |
+        +-- replication reads from local VDisks
+        +-- balancing reads
+```
+
+NodeWarden remains the only quoter writer. No controller actor, actor ID,
+generation protocol, or cross-node event is needed.
+
+Already scheduled quoter events retain the old schedule after a rate change.
+This produces a short delayed response but does not change the eventual limit.
 
 ## Monitoring
 
-Expose per PDisk:
+`ReplPDiskReadRateBytesPerSecond` exposes the current allowed replication read
+rate for each PDisk. Existing latency histograms and quoter throttling counters
+provide the inputs needed to compare user latency, replication demand, and the
+chosen rate.
 
-- enabled state;
-- current allowed read rate as the `ReplPDiskReadRateBytesPerSecond` gauge;
-- calculated rate;
-- configured min and max rates;
-- `ReadOnlineRt` byte delta for the window;
-- calculated `ReadOnlineRt` bytes per second;
-- foreground write byte delta for the window;
-- calculated foreground write bytes per second;
-- increase-eligible window count;
-- shared-quoter throttled time for the window;
-- rate increase/decrease counters;
-- time since the last snapshot.
+Future diagnostics may expose the pooled p90, gradient, back-step count, and
+increase-eligible count. They are not required to operate the first version.
 
-## Rollout
+## Tests
 
-1. Deploy counter snapshotting, controller code, and monitoring without setting
-   `AdaptiveMaxReadBytesPerSecond`. This preserves the old static behavior.
-2. On a small canary set, set `AdaptiveMaxReadBytesPerSecond` equal to the old
-   static rate. This enables the control path without expanding the previous
-   resource envelope.
-3. Validate convergence, foreground latency, and replication completion during
-   idle load, steady load, and foreground bursts.
-4. Raise `AdaptiveMaxReadBytesPerSecond` above the old static rate on the
-   canary set.
-5. Enable independently by media type and cluster.
+Controller unit tests cover:
 
-## Test plan
+- disabled and original bandwidth-feedback behavior;
+- the ten-percent increase step and six-window delay;
+- no increase without quoter demand;
+- the latency deadband;
+- one- and multi-step proportional decreases;
+- clamping at the positive minimum and maximum;
+- the absolute latency reset, including repeated overload at minimum;
+- a small accepted one-step sawtooth around the absolute limit;
+- empty healthy windows and empty stalled-device windows;
+- one settling window after every actual rate change;
+- invalid ranges and a zero maximum latency.
 
-### Counter snapshot tests
+Integration tests should additionally verify:
 
-- `FastRead` and `Discover` increment `ReadOnlineRt`;
-- replication and foreground `AsyncRead` do not increment `ReadOnlineRt`;
-- large and small `HullOnlineRt` reads contribute their full byte sizes;
-- `WriteLog` and `WriteHugeUser` contribute to foreground write bytes;
-- replication `WriteComp` and background write classes do not contribute;
-- one-second PDisk wakeups do not publish a sample before five seconds elapse;
-- the first wakeup at or after five seconds publishes the correct byte delta;
-- snapshotting does not reset the existing monitoring counters;
-- counter reset or wrap establishes a new baseline without producing an
-  invalid rate decision.
+- a five-second histogram delta and nearest-rank pooled p90;
+- a PDisk restart establishes a new histogram baseline while retaining the
+  current quoter rate;
+- replication increases on an idle healthy PDisk with sustained demand;
+- `FastRead`, `PutTabletLog`, and `PutUserData` latency growth decreases the
+  rate;
+- stable latency above the configured maximum resets the rate to the minimum;
+- foreground work completes and replication eventually finishes.
 
-### Controller tests
+## Possible future improvements
 
-- increased `ReadOnlineRt` bytes decrease the desired rate after one window;
-- foreground write bytes decrease the desired rate after one window;
-- the desired rate subtracts observed foreground read and write bytes per
-  second and is clamped to positive min/max bounds;
-- the increase step is 10% of `AdaptiveMaxReadBytesPerSecond`, rounded upward
-  and clamped;
-- six increase-eligible windows increase the rate only when throttled time is
-  nonzero, then reset the counter;
-- six increase-eligible windows without demand hold the counter and rate;
-- a window without foreground reads or writes cannot increase the rate without
-  replication throttling demand;
-- rates are clamped to positive min/max bounds;
-- missing snapshots hold the current rate;
-- ICB updates of the lower/static rate clamp the current rate;
-- absence of `AdaptiveMaxReadBytesPerSecond` does not change current production
-  behavior;
-- PDisk actor restart preserves controller state and current rate.
-
-### Quoter and NodeWarden tests
-
-- the adaptive override does not modify the shared ICB default;
-- an ICB update does not reset an adaptive rate unexpectedly;
-- lowering and raising the rate changes throughput for newly quoted events;
-- already scheduled events keep the old schedule for a measured bounded delay;
-- balancing remains subject to the shared read quoter.
-
-### Functional test
-
-With real YDB processes, run foreground traffic and replication on the same
-PDisk:
-
-1. start replication with an active read-quoter limit;
-2. apply `GetFast` load and observe a one-window rate decrease proportional to
-   `ReadOnlineRt.Bytes`;
-3. separately apply foreground write load and observe a one-window rate
-   decrease from `WriteLog.Bytes` and `WriteHugeUser.Bytes`;
-4. remove or reduce foreground load while replication still hits the quoter;
-5. observe a rate increase after six increase-eligible windows;
-6. verify foreground latency and eventual replication completion.
-
-Run at least one HDD and one SSD/NVMe case. Include small random and large
-sequential `GetFast` workloads to measure the limits of the byte-cost
-approximation.
-
-## Recommended first implementation
-
-Implement only:
-
-1. five-second deltas of the existing `ReadOnlineRt`, `WriteLog`, and
-   `WriteHugeUser` counters;
-2. a plain `TReplicationRateController` inside `TPDiskRecord`;
-3. NodeWarden configuration, quoter update, and monitoring wiring.
-
-This keeps the existing scheduler, token protocol, network limits, write limit,
-VDisk/PDisk request path, and replication state machine unchanged.
+If production data shows persistent oscillation or poor utilization, consider
+BBR-like delivered-bandwidth estimation or Vegas-like queue-delay baselines.
+Do not add gain cycling, deliberate overshoot, per-class targets, or size
+buckets without measurements showing that the simple relative-gradient model
+is insufficient.
