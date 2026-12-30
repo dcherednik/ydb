@@ -3,7 +3,52 @@
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 #include <ydb/core/base/feature_flags.h>
 
+#include <cmath>
+
 namespace NKikimr {
+
+std::optional<double> InterpolateHistogramQuantile(
+        const NMonitoring::IHistogramSnapshot& snapshot,
+        TConstArrayRef<ui64> buckets,
+        double quantile) {
+    if (snapshot.Count() != buckets.size() || buckets.empty() || !std::isfinite(quantile)
+            || quantile < 0.0 || quantile > 1.0) {
+        return std::nullopt;
+    }
+
+    ui64 samples = 0;
+    for (const ui64 value : buckets) {
+        samples += value;
+    }
+    if (!samples) {
+        return std::nullopt;
+    }
+
+    const double rank = quantile * static_cast<double>(samples);
+    ui64 cumulative = 0;
+    for (ui32 i = 0; i < buckets.size(); ++i) {
+        const ui64 previous = cumulative;
+        cumulative += buckets[i];
+        if (static_cast<double>(cumulative) < rank) {
+            continue;
+        }
+
+        const double upperBound = snapshot.UpperBound(i);
+        if (!std::isfinite(upperBound) || upperBound == NMonitoring::HISTOGRAM_INF_BOUND) {
+            return i ? snapshot.UpperBound(i - 1) : 0.0;
+        }
+
+        const double lowerBound = i ? snapshot.UpperBound(i - 1) : 0.0;
+        if (!buckets[i]) {
+            return upperBound;
+        }
+        const double fraction = (rank - static_cast<double>(previous))
+            / static_cast<double>(buckets[i]);
+        return lowerBound + (upperBound - lowerBound) * fraction;
+    }
+
+    return std::nullopt;
+}
 
 TPDiskMon::TPDiskMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters, ui32 pDiskId,
         TPDiskConfig *cfg)

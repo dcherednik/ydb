@@ -96,6 +96,16 @@ namespace NKikimr::NStorage {
         TReplQuoter::TPtr ReplPDiskReadQuoter;
         TReplQuoter::TPtr ReplPDiskWriteQuoter;
         ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadRateBytesPerSecond;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadUserLatencyMs;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadUserLatencySamples;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadUserLatencyGradientPermille;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadBackSteps;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadIncreaseEligibleWindows;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadHasDemand;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadLatencyLimitHits;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadGradientHits;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadRateIncreases;
+        ::NMonitoring::TDynamicCounters::TCounterPtr ReplPDiskReadDeviceStallWindows;
         TReplicationRateController ReplRateController;
         std::optional<ui64> ReplAdaptiveMaxReadBytesPerSecond;
         std::optional<ui64> ReplMaxUserLatencyOnReplicationMs;

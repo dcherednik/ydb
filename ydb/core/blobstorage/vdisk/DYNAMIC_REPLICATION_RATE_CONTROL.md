@@ -89,8 +89,12 @@ histograms:
 
 PDisk takes cumulative snapshots of the three existing histograms. Every five
 seconds it subtracts the previous bucket values, pools the interval buckets,
-and calculates one nearest-rank p90 value in milliseconds. No new request
-latency instrumentation is introduced.
+and calculates one p90 value in milliseconds. The percentile is linearly
+interpolated inside the selected histogram bucket, using the same model as
+Prometheus `histogram_quantile`. Using the bucket upper bound directly would
+turn a small distribution change into a `32 -> 64 ms` step on the default ROT
+histogram and produce a false 100% latency gradient. No new request latency
+instrumentation is introduced.
 
 Regular replication reads use `HullOnlineOther`, and replicated SST writes use
 `HullComp`, so neither enters this signal. `LogResponseTime` may contain a small
@@ -299,8 +303,20 @@ rate for each PDisk. Existing latency histograms and quoter throttling counters
 provide the inputs needed to compare user latency, replication demand, and the
 chosen rate.
 
-Future diagnostics may expose the pooled p90, gradient, back-step count, and
-increase-eligible count. They are not required to operate the first version.
+The controller additionally exposes these per-PDisk sensors:
+
+- `ReplPDiskReadUserLatencyMs` and `ReplPDiskReadUserLatencySamples`;
+- `ReplPDiskReadUserLatencyGradientPermille`;
+- `ReplPDiskReadBackSteps`;
+- `ReplPDiskReadIncreaseEligibleWindows`;
+- `ReplPDiskReadHasDemand`;
+- cumulative `ReplPDiskReadLatencyLimitHits`;
+- cumulative `ReplPDiskReadGradientHits`;
+- cumulative `ReplPDiskReadRateIncreases`;
+- cumulative `ReplPDiskReadDeviceStallWindows`.
+
+The hit counters explain the decision without introducing a decision-state
+enum into the controller.
 
 ## Tests
 
@@ -320,7 +336,7 @@ Controller unit tests cover:
 
 Integration tests should additionally verify:
 
-- a five-second histogram delta and nearest-rank pooled p90;
+- a five-second histogram delta and interpolated pooled p90;
 - a PDisk restart establishes a new histogram baseline while retaining the
   current quoter rate;
 - replication increases on an idle healthy PDisk with sustained demand;

@@ -23,6 +23,9 @@
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 
+#include <cmath>
+#include <limits>
+
 using namespace NKikimr;
 using namespace NStorage;
 
@@ -38,6 +41,19 @@ namespace {
         const auto& controlOptions = field->options().GetExtension(NKikimrConfig::ControlOptions);
         Y_ABORT_UNLESS(controlOptions.HasDefaultValue());
         return controlOptions.GetDefaultValue();
+    }
+
+    i64 ToPermille(double value) {
+        constexpr double minValue = static_cast<double>(std::numeric_limits<i64>::min());
+        constexpr double maxValue = static_cast<double>(std::numeric_limits<i64>::max());
+        const double scaled = value * 1'000.0;
+        if (scaled <= minValue) {
+            return std::numeric_limits<i64>::min();
+        }
+        if (scaled >= maxValue) {
+            return std::numeric_limits<i64>::max();
+        }
+        return static_cast<i64>(std::llround(scaled));
     }
 
 } // anonymous namespace
@@ -1354,6 +1370,26 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
     if (pdisk.ReplPDiskReadRateBytesPerSecond) {
         pdisk.ReplPDiskReadRateBytesPerSecond->Set(result.CurrentRate);
+    }
+
+    if (pdisk.ReplRateController.IsLatencyControlEnabled()) {
+        pdisk.ReplPDiskReadUserLatencyMs->Set(result.UserLatencyMs);
+        pdisk.ReplPDiskReadUserLatencySamples->Set(sample->UserLatencySamples);
+        pdisk.ReplPDiskReadUserLatencyGradientPermille->Set(ToPermille(result.UserLatencyGradient));
+        pdisk.ReplPDiskReadBackSteps->Set(result.BackSteps);
+        pdisk.ReplPDiskReadIncreaseEligibleWindows->Set(result.IncreaseEligibleWindows);
+        pdisk.ReplPDiskReadHasDemand->Set(hasReplicationDemand);
+
+        if (sample->DeviceStalled) {
+            pdisk.ReplPDiskReadDeviceStallWindows->Inc();
+        } else if (sample->UserLatencySamples
+                && sample->UserLatencyMs >= *pdisk.ReplRateController.GetMaxUserLatencyMs()) {
+            pdisk.ReplPDiskReadLatencyLimitHits->Inc();
+        } else if (result.UserLatencyGradient > TReplicationRateController::LatencyGradientDeadband) {
+            pdisk.ReplPDiskReadGradientHits->Inc();
+        } else if (result.RateChanged) {
+            pdisk.ReplPDiskReadRateIncreases->Inc();
+        }
     }
 }
 

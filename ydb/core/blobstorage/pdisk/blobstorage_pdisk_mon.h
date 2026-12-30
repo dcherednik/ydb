@@ -13,10 +13,19 @@
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 #include <library/cpp/monlib/dynamic_counters/percentile/percentile_lg.h>
+#include <library/cpp/monlib/metrics/histogram_snapshot.h>
+#include <util/generic/array_ref.h>
 #include <util/generic/vector.h>
+
+#include <optional>
 
 
 namespace NKikimr {
+
+std::optional<double> InterpolateHistogramQuantile(
+    const NMonitoring::IHistogramSnapshot& snapshot,
+    TConstArrayRef<ui64> buckets,
+    double quantile);
 
 struct TPDiskConfig;
 

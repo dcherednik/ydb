@@ -426,10 +426,31 @@ namespace NKikimr::NStorage {
         }
         if (readBytesPerSecond) {
             record.ReplPDiskReadQuoter = std::make_shared<TReplQuoter>(*readBytesPerSecond);
-            record.ReplPDiskReadRateBytesPerSecond = GetServiceCounters(AppData()->Counters, "pdisks")
+            const auto counters = GetServiceCounters(AppData()->Counters, "pdisks")
                 ->GetSubgroup("pdisk", Sprintf("%09" PRIu32, pdisk.GetPDiskID()))
-                ->GetSubgroup("media", to_lower(category.TypeStrShort()))
-                ->GetCounter("ReplPDiskReadRateBytesPerSecond", false);
+                ->GetSubgroup("media", to_lower(category.TypeStrShort()));
+            record.ReplPDiskReadRateBytesPerSecond = counters->GetCounter(
+                "ReplPDiskReadRateBytesPerSecond", false);
+            record.ReplPDiskReadUserLatencyMs = counters->GetCounter(
+                "ReplPDiskReadUserLatencyMs", false);
+            record.ReplPDiskReadUserLatencySamples = counters->GetCounter(
+                "ReplPDiskReadUserLatencySamples", false);
+            record.ReplPDiskReadUserLatencyGradientPermille = counters->GetCounter(
+                "ReplPDiskReadUserLatencyGradientPermille", false);
+            record.ReplPDiskReadBackSteps = counters->GetCounter(
+                "ReplPDiskReadBackSteps", false);
+            record.ReplPDiskReadIncreaseEligibleWindows = counters->GetCounter(
+                "ReplPDiskReadIncreaseEligibleWindows", false);
+            record.ReplPDiskReadHasDemand = counters->GetCounter(
+                "ReplPDiskReadHasDemand", false);
+            record.ReplPDiskReadLatencyLimitHits = counters->GetCounter(
+                "ReplPDiskReadLatencyLimitHits", true);
+            record.ReplPDiskReadGradientHits = counters->GetCounter(
+                "ReplPDiskReadGradientHits", true);
+            record.ReplPDiskReadRateIncreases = counters->GetCounter(
+                "ReplPDiskReadRateIncreases", true);
+            record.ReplPDiskReadDeviceStallWindows = counters->GetCounter(
+                "ReplPDiskReadDeviceStallWindows", true);
             const ui64 baseRate = static_cast<ui64>(*readBytesPerSecond);
             if (!record.ReplRateController.Configure(baseRate, record.ReplAdaptiveMaxReadBytesPerSecond,
                     record.ReplMaxUserLatencyOnReplicationMs)) {

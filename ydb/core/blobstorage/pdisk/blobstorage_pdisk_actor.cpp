@@ -307,18 +307,11 @@ public:
             return result;
         }
 
-        const ui64 rank = result.Samples - result.Samples / 10; // nearest-rank p90
-        ui64 cumulative = 0;
-        for (ui32 i = 0; i < delta.size(); ++i) {
-            cumulative += delta[i];
-            if (cumulative >= rank) {
-                const double upperBound = snapshots.front()->UpperBound(i);
-                result.LatencyMs = !std::isfinite(upperBound)
-                    || upperBound >= static_cast<double>(std::numeric_limits<ui64>::max())
-                    ? std::numeric_limits<ui64>::max()
-                    : static_cast<ui64>(std::ceil(upperBound));
-                break;
-            }
+        const auto latency = InterpolateHistogramQuantile(*snapshots.front(), delta, 0.9);
+        if (!latency || *latency >= static_cast<double>(std::numeric_limits<ui64>::max())) {
+            result.LatencyMs = std::numeric_limits<ui64>::max();
+        } else {
+            result.LatencyMs = static_cast<ui64>(std::ceil(*latency));
         }
         return result;
     }

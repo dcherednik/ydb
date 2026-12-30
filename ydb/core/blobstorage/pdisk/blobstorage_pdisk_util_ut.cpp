@@ -30,6 +30,33 @@ namespace NKikimr { namespace NPDisk {
 
 Y_UNIT_TEST_SUITE(TPDiskUtil) {
 
+    Y_UNIT_TEST(InterpolateHistogramQuantileAvoidsBucketBoundaryJumps) {
+        const TVector<double> bounds{8, 16, 32, 64, NMonitoring::HISTOGRAM_INF_BOUND};
+        const TVector<ui64> values{0, 10, 90, 0, 0};
+        const auto snapshot = NMonitoring::ExplicitHistogramSnapshot(bounds, values);
+
+        const auto p90 = InterpolateHistogramQuantile(*snapshot, values, 0.9);
+        UNIT_ASSERT(p90);
+        UNIT_ASSERT_DOUBLES_EQUAL(*p90, 30.2222222222, 1e-9);
+
+        // Moving one observation over the 32 ms boundary must move the result smoothly
+        // inside the next bucket instead of changing it from 32 to 64 ms.
+        const TVector<ui64> crossedValues{0, 5, 84, 11, 0};
+        const auto crossedP90 = InterpolateHistogramQuantile(*snapshot, crossedValues, 0.9);
+        UNIT_ASSERT(crossedP90);
+        UNIT_ASSERT_DOUBLES_EQUAL(*crossedP90, 34.9090909091, 1e-9);
+    }
+
+    Y_UNIT_TEST(InterpolateHistogramQuantileUsesLastFiniteBoundForOverflowBucket) {
+        const TVector<double> bounds{8, 16, 32, NMonitoring::HISTOGRAM_INF_BOUND};
+        const TVector<ui64> values{0, 0, 0, 10};
+        const auto snapshot = NMonitoring::ExplicitHistogramSnapshot(bounds, values);
+
+        const auto p90 = InterpolateHistogramQuantile(*snapshot, values, 0.9);
+        UNIT_ASSERT(p90);
+        UNIT_ASSERT_DOUBLES_EQUAL(*p90, 32.0, 1e-9);
+    }
+
     Y_UNIT_TEST(NativeThreadAppliesConfiguredAffinity) {
 #if defined(_linux_)
         // The thread must set its own affinity; the creator's affinity must never change.
