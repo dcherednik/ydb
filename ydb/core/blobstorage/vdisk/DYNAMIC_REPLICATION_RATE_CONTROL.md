@@ -56,7 +56,7 @@ The fields select one of three modes:
 2. With `AdaptiveMaxReadBytesPerSecond`, but without
    `MaxUserLatencyOnReplicationMs`, the existing foreground-bandwidth feedback
    algorithm is used.
-3. With both optional fields, the latency-gradient algorithm described below
+3. With both optional fields, the latency-threshold algorithm described below
    is used.
 
 This makes adding the latency controller backward compatible: existing
@@ -132,7 +132,7 @@ baseline and produces no decision from the incomplete interval. The controller
 and quoter live in `TPDiskRecord`, so their current rate survives a PDisk actor
 restart.
 
-## Latency-gradient controller
+## Latency-threshold controller
 
 For each PDisk the controller stores:
 
@@ -140,7 +140,6 @@ For each PDisk the controller stores:
 CurrentRate
 LatencyReference
 IncreaseEligibleWindows
-SettlingWindows
 ```
 
 The increase step is ten percent of the configured maximum, rounded upward:
@@ -149,7 +148,8 @@ The increase step is ten percent of the configured maximum, rounded upward:
 RateStep = ceil(AdaptiveMaxReadBytesPerSecond / 10)
 ```
 
-The latency gradient compares consecutive usable windows:
+The controller also calculates a shadow latency gradient between consecutive
+usable windows:
 
 ```text
 Gradient = (CurrentLatency - LatencyReference)
@@ -157,8 +157,11 @@ Gradient = (CurrentLatency - LatencyReference)
 ```
 
 The fixed five-second interval makes an additional division by elapsed time
-unnecessary. The value is a relative window-to-window slope rather than a
-physical derivative in milliseconds per second.
+unnecessary. The value is exported for observation only. Production data
+showed that consecutive five-second p90 values are too noisy at low request
+rates: the gradient exceeded 10% in roughly a third of windows even on PDisks
+without replication demand. Consequently, the gradient never changes the rate
+and never resets `IncreaseEligibleWindows`.
 
 ### Absolute latency guard
 
@@ -170,9 +173,9 @@ if CurrentLatency >= MaxUserLatencyOnReplicationMs:
     IncreaseEligibleWindows = 0
 ```
 
-This check is unconditional, including during a settling window and when the
-rate is already at the minimum. It recovers from a missed rising edge and from
-a stable high-latency plateau.
+This check is unconditional, including when the rate is already at the
+minimum. It is the only user-latency signal that decreases the rate and
+recovers from a stable high-latency plateau.
 
 No separate saturated state or hysteresis is needed:
 
@@ -181,41 +184,12 @@ No separate saturated state or hysteresis is needed:
 - if the minimum is safe but the first increase step reaches the limit, the
   controller alternates by at most one step. This small sawtooth is accepted.
 
-### Proportional decrease
-
-A relative increase of up to ten percent is treated as noise and permits the
-normal increase path. Above that deadband, the controller moves back one or
-more rate steps:
-
-```text
-Deadband = 0.10
-GradientPerBackStep = 0.25
-
-if Gradient > Deadband:
-    BackSteps = max(1, ceil((Gradient - Deadband)
-                            / GradientPerBackStep))
-    CurrentRate = max(ReadBytesPerSecond,
-                      CurrentRate - BackSteps * RateStep)
-    IncreaseEligibleWindows = 0
-```
-
-Examples:
-
-| Gradient | Decision |
-|---:|---|
-| `0.00` | Increase remains eligible |
-| `0.10` | Increase remains eligible |
-| `0.25` | Move back one step |
-| `0.50` | Move back two steps |
-
-The decrease is bounded by the configured minimum and cannot underflow.
-
 ### Slow increase
 
-For a nonempty window whose gradient is at most the deadband, or an empty
-window on a healthy device, increment `IncreaseEligibleWindows`. After six
-eligible windows, increase by one bounded `RateStep`, but only if the shared
-replication read quoter accumulated nonzero throttled time:
+For every window below the absolute latency limit, including an empty window on
+a healthy device, increment `IncreaseEligibleWindows`. After six eligible
+windows, increase by one bounded `RateStep`, but only if the shared replication
+read quoter accumulated nonzero throttled time:
 
 ```text
 if IncreaseEligibleWindows == 6 and HasReplicationDemand:
@@ -232,13 +206,6 @@ increase-eligible.
 At one increase per six five-second windows, reaching the maximum takes at most
 ten steps, or roughly five minutes. If production needs faster probing, reduce
 the number of eligible windows rather than enlarge the step.
-
-### Settling after a rate change
-
-After an actual increase or decrease, one subsequent window is ignored for the
-gradient calculation. This prevents the response to the rate change from being
-immediately interpreted as a new independent trend. The absolute latency guard
-still runs during this window.
 
 ### Empty samples and a stalled device
 
@@ -306,17 +273,21 @@ chosen rate.
 The controller additionally exposes these per-PDisk sensors:
 
 - `ReplPDiskReadUserLatencyMs` and `ReplPDiskReadUserLatencySamples`;
-- `ReplPDiskReadUserLatencyGradientPermille`;
-- `ReplPDiskReadBackSteps`;
+- shadow `ReplPDiskReadUserLatencyGradientPermille`;
+- `ReplPDiskReadBackSteps`, retained as a compatibility gauge and always zero
+  in threshold-only mode;
 - `ReplPDiskReadIncreaseEligibleWindows`;
 - `ReplPDiskReadHasDemand`;
 - cumulative `ReplPDiskReadLatencyLimitHits`;
-- cumulative `ReplPDiskReadGradientHits`;
+- cumulative shadow `ReplPDiskReadGradientHits`, which does not represent a
+  rate-control decision;
 - cumulative `ReplPDiskReadRateIncreases`;
 - cumulative `ReplPDiskReadDeviceStallWindows`.
 
-The hit counters explain the decision without introducing a decision-state
-enum into the controller.
+`ReplPDiskReadLatencyLimitHits`, `ReplPDiskReadRateIncreases`, and
+`ReplPDiskReadDeviceStallWindows` explain control decisions without introducing
+a decision-state enum. `ReplPDiskReadGradientHits` measures how often the old
+gradient policy would have reacted.
 
 ## Tests
 
@@ -325,13 +296,11 @@ Controller unit tests cover:
 - disabled and original bandwidth-feedback behavior;
 - the ten-percent increase step and six-window delay;
 - no increase without quoter demand;
-- the latency deadband;
-- one- and multi-step proportional decreases;
+- noisy and extreme latency gradients being monitoring-only;
 - clamping at the positive minimum and maximum;
 - the absolute latency reset, including repeated overload at minimum;
 - a small accepted one-step sawtooth around the absolute limit;
 - empty healthy windows and empty stalled-device windows;
-- one settling window after every actual rate change;
 - invalid ranges and a zero maximum latency.
 
 Integration tests should additionally verify:
@@ -340,8 +309,8 @@ Integration tests should additionally verify:
 - a PDisk restart establishes a new histogram baseline while retaining the
   current quoter rate;
 - replication increases on an idle healthy PDisk with sustained demand;
-- `FastRead`, `PutTabletLog`, and `PutUserData` latency growth decreases the
-  rate;
+- `FastRead`, `PutTabletLog`, and `PutUserData` latency reaching the configured
+  threshold resets the rate;
 - stable latency above the configured maximum resets the rate to the minimum;
 - foreground work completes and replication eventually finishes.
 
@@ -350,5 +319,5 @@ Integration tests should additionally verify:
 If production data shows persistent oscillation or poor utilization, consider
 BBR-like delivered-bandwidth estimation or Vegas-like queue-delay baselines.
 Do not add gain cycling, deliberate overshoot, per-class targets, or size
-buckets without measurements showing that the simple relative-gradient model
-is insufficient.
+buckets without measurements showing that the simple threshold model is
+insufficient.

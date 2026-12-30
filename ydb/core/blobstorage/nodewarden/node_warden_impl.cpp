@@ -1380,14 +1380,17 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
         pdisk.ReplPDiskReadIncreaseEligibleWindows->Set(result.IncreaseEligibleWindows);
         pdisk.ReplPDiskReadHasDemand->Set(hasReplicationDemand);
 
+        const bool latencyLimitHit = sample->UserLatencySamples
+            && sample->UserLatencyMs >= *pdisk.ReplRateController.GetMaxUserLatencyMs();
         if (sample->DeviceStalled) {
             pdisk.ReplPDiskReadDeviceStallWindows->Inc();
-        } else if (sample->UserLatencySamples
-                && sample->UserLatencyMs >= *pdisk.ReplRateController.GetMaxUserLatencyMs()) {
+        } else if (latencyLimitHit) {
             pdisk.ReplPDiskReadLatencyLimitHits->Inc();
-        } else if (result.UserLatencyGradient > TReplicationRateController::LatencyGradientDeadband) {
+        }
+        if (result.UserLatencyGradient > TReplicationRateController::LatencyGradientDeadband) {
             pdisk.ReplPDiskReadGradientHits->Inc();
-        } else if (result.RateChanged) {
+        }
+        if (result.RateChanged && !latencyLimitHit) {
             pdisk.ReplPDiskReadRateIncreases->Inc();
         }
     }

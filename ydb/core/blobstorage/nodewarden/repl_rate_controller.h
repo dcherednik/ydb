@@ -10,7 +10,6 @@ class TReplicationRateController {
 public:
     static constexpr ui32 IncreaseWindowCount = 6;
     static constexpr double LatencyGradientDeadband = 0.10;
-    static constexpr double LatencyGradientPerBackStep = 0.25;
 
     struct TResult {
         ui64 CurrentRate = 0;
@@ -72,7 +71,6 @@ private:
     ui64 CurrentRate = 0;
     ui32 IncreaseEligibleWindows = 0;
     std::optional<ui64> LatencyReferenceMs;
-    ui32 SettlingWindows = 0;
 };
 
 } // namespace NKikimr::NStorage

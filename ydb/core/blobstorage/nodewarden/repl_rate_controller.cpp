@@ -1,7 +1,6 @@
 #include "repl_rate_controller.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace NKikimr::NStorage {
@@ -25,7 +24,6 @@ bool TReplicationRateController::Configure(ui64 baseRate, std::optional<ui64> ad
     MaxUserLatencyMs = maxUserLatencyMs;
     IncreaseEligibleWindows = 0;
     LatencyReferenceMs.reset();
-    SettlingWindows = 0;
 
     if (!IsEnabled() || !wasEnabled) {
         CurrentRate = BaseRate;
@@ -96,17 +94,12 @@ TReplicationRateController::TResult TReplicationRateController::UpdateLatency(ui
     if (deviceStalled) {
         IncreaseEligibleWindows = 0;
         LatencyReferenceMs.reset();
-        SettlingWindows = 0;
         result.IncreaseEligibleWindows = 0;
         return result;
     }
 
     if (!userLatencySamples) {
         LatencyReferenceMs.reset();
-        if (SettlingWindows) {
-            --SettlingWindows;
-            return result;
-        }
         return IncreaseIfEligible(result, hasReplicationDemand);
     }
 
@@ -114,48 +107,16 @@ TReplicationRateController::TResult TReplicationRateController::UpdateLatency(ui
         result.RateChanged = CurrentRate != BaseRate;
         CurrentRate = BaseRate;
         IncreaseEligibleWindows = 0;
-        SettlingWindows = result.RateChanged ? 1 : 0;
         SetLatencyReference(userLatencyMs);
         result.CurrentRate = CurrentRate;
         result.IncreaseEligibleWindows = 0;
         return result;
     }
 
-    if (SettlingWindows) {
-        --SettlingWindows;
-        SetLatencyReference(userLatencyMs);
-        return result;
-    }
-
-    if (!LatencyReferenceMs) {
-        SetLatencyReference(userLatencyMs);
-        return result;
-    }
-
-    const double reference = static_cast<double>(std::max<ui64>(*LatencyReferenceMs, 1));
-    result.UserLatencyGradient = (static_cast<double>(userLatencyMs)
-        - static_cast<double>(*LatencyReferenceMs)) / reference;
-
-    if (result.UserLatencyGradient > LatencyGradientDeadband) {
-        const ui64 rateStep = GetRateStep();
-        const ui64 availableRate = CurrentRate - BaseRate;
-        const ui64 availableSteps = availableRate / rateStep + (availableRate % rateStep != 0);
-        const double requestedSteps = std::ceil(
-            (result.UserLatencyGradient - LatencyGradientDeadband) / LatencyGradientPerBackStep);
-        result.BackSteps = requestedSteps >= static_cast<double>(availableSteps)
-            ? static_cast<ui32>(availableSteps)
-            : std::max<ui32>(static_cast<ui32>(requestedSteps), 1);
-        const ui64 newRate = result.BackSteps >= availableSteps
-            ? BaseRate
-            : CurrentRate - result.BackSteps * rateStep;
-        result.RateChanged = newRate != CurrentRate;
-        CurrentRate = newRate;
-        IncreaseEligibleWindows = 0;
-        SettlingWindows = result.RateChanged ? 1 : 0;
-        SetLatencyReference(userLatencyMs);
-        result.CurrentRate = CurrentRate;
-        result.IncreaseEligibleWindows = 0;
-        return result;
+    if (LatencyReferenceMs) {
+        const double reference = static_cast<double>(std::max<ui64>(*LatencyReferenceMs, 1));
+        result.UserLatencyGradient = (static_cast<double>(userLatencyMs)
+            - static_cast<double>(*LatencyReferenceMs)) / reference;
     }
 
     SetLatencyReference(userLatencyMs);
@@ -173,7 +134,6 @@ TReplicationRateController::TResult TReplicationRateController::IncreaseIfEligib
         if (IncreaseEligibleWindows == IncreaseWindowCount && hasReplicationDemand) {
             CurrentRate += std::min(GetRateStep(), *AdaptiveMaxRate - CurrentRate);
             IncreaseEligibleWindows = 0;
-            SettlingWindows = 1;
             result.RateChanged = true;
         }
     } else {
