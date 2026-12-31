@@ -431,24 +431,32 @@ namespace NKikimr::NStorage {
                 ->GetSubgroup("media", to_lower(category.TypeStrShort()));
             record.ReplPDiskReadRateBytesPerSecond = counters->GetCounter(
                 "ReplPDiskReadRateBytesPerSecond", false);
+            record.ReplPDiskReadDesiredRateBytesPerSecond = counters->GetCounter(
+                "ReplPDiskReadDesiredRateBytesPerSecond", false);
+            record.ReplPDiskReadForegroundLoadPermille = counters->GetCounter(
+                "ReplPDiskReadForegroundLoadPermille", false);
+            record.ReplPDiskReadCorrectedForegroundLoadPermille = counters->GetCounter(
+                "ReplPDiskReadCorrectedForegroundLoadPermille", false);
+            record.ReplPDiskReadDeviceBusyPermille = counters->GetCounter(
+                "ReplPDiskReadDeviceBusyPermille", false);
+            record.ReplPDiskReadDriveModelCorrectionPermille = counters->GetCounter(
+                "ReplPDiskReadDriveModelCorrectionPermille", false);
             record.ReplPDiskReadUserLatencyMs = counters->GetCounter(
                 "ReplPDiskReadUserLatencyMs", false);
             record.ReplPDiskReadUserLatencySamples = counters->GetCounter(
                 "ReplPDiskReadUserLatencySamples", false);
-            record.ReplPDiskReadUserLatencyGradientPermille = counters->GetCounter(
-                "ReplPDiskReadUserLatencyGradientPermille", false);
-            record.ReplPDiskReadBackSteps = counters->GetCounter(
-                "ReplPDiskReadBackSteps", false);
             record.ReplPDiskReadIncreaseEligibleWindows = counters->GetCounter(
                 "ReplPDiskReadIncreaseEligibleWindows", false);
             record.ReplPDiskReadHasDemand = counters->GetCounter(
                 "ReplPDiskReadHasDemand", false);
             record.ReplPDiskReadLatencyLimitHits = counters->GetCounter(
                 "ReplPDiskReadLatencyLimitHits", true);
-            record.ReplPDiskReadGradientHits = counters->GetCounter(
-                "ReplPDiskReadGradientHits", true);
             record.ReplPDiskReadRateIncreases = counters->GetCounter(
                 "ReplPDiskReadRateIncreases", true);
+            record.ReplPDiskReadRateDecreases = counters->GetCounter(
+                "ReplPDiskReadRateDecreases", true);
+            record.ReplPDiskReadBusyIncreaseBlocks = counters->GetCounter(
+                "ReplPDiskReadBusyIncreaseBlocks", true);
             record.ReplPDiskReadDeviceStallWindows = counters->GetCounter(
                 "ReplPDiskReadDeviceStallWindows", true);
             const ui64 baseRate = static_cast<ui64>(*readBytesPerSecond);

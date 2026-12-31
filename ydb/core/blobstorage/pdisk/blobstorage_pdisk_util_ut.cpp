@@ -30,6 +30,17 @@ namespace NKikimr { namespace NPDisk {
 
 Y_UNIT_TEST_SUITE(TPDiskUtil) {
 
+    Y_UNIT_TEST(AdaptiveReplicationForegroundClassification) {
+        UNIT_ASSERT(IsForegroundRequest(ERequestType::RequestLogWrite, NPriInternal::LogWrite));
+        UNIT_ASSERT(IsForegroundRequest(ERequestType::RequestChunkRead, NPriRead::HullOnlineRt));
+        UNIT_ASSERT(IsForegroundRequest(ERequestType::RequestChunkWrite, NPriWrite::HullHugeUserData));
+
+        UNIT_ASSERT(!IsForegroundRequest(ERequestType::RequestChunkRead, NPriRead::HullOnlineOther));
+        UNIT_ASSERT(!IsForegroundRequest(ERequestType::RequestChunkRead, NPriRead::HullLow));
+        UNIT_ASSERT(!IsForegroundRequest(ERequestType::RequestChunkWrite, NPriWrite::HullHugeAsyncBlob));
+        UNIT_ASSERT(!IsForegroundRequest(ERequestType::RequestChunkWrite, NPriWrite::HullComp));
+    }
+
     Y_UNIT_TEST(InterpolateHistogramQuantileAvoidsBucketBoundaryJumps) {
         const TVector<double> bounds{8, 16, 32, 64, NMonitoring::HISTOGRAM_INF_BOUND};
         const TVector<ui64> values{0, 10, 90, 0, 0};

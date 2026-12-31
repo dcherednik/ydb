@@ -85,8 +85,8 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
     TActorId NodeWardenServiceId;
 
     TMonotonic LastReplRateSampleTimestamp;
-    ui64 LastOnlineRtReadBytes = 0;
-    ui64 LastForegroundWriteBytes = 0;
+    ui64 LastForegroundEstimatedCostNs = 0;
+    ui64 LastDeviceBusyMs = 0;
     ui64 LastReplRateDeviceLandings = 0;
     TVector<ui64> LastReplUserLatencyBuckets;
 
@@ -320,9 +320,8 @@ public:
         PDisk = new TPDisk(PCtx, Cfg, PDiskCounters);
 
         LastReplRateSampleTimestamp = TActivationContext::Monotonic();
-        LastOnlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
-        LastForegroundWriteBytes = static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
-            + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
+        LastForegroundEstimatedCostNs = *PDisk->Mon.ForegroundEstimatedCostNs;
+        LastDeviceBusyMs = PDisk->Mon.IdleLight.GetGreenMs();
         LastReplRateDeviceLandings = *PDisk->Mon.DeviceLandings;
         SnapshotReplUserLatency();
 
@@ -1248,37 +1247,43 @@ public:
     void HandleWakeup() {
         Schedule(TDuration::MilliSeconds(Cfg->StatisticsUpdateIntervalMs), new TEvents::TEvWakeup());
 
+        // Flush the current in-flight state into DeviceBusyTimeMsPerSec before
+        // taking the adaptive replication sample.
+        PDisk->Mon.UpdateLights();
+
         const TMonotonic now = TActivationContext::Monotonic();
         const TDuration replRateWindow = now - LastReplRateSampleTimestamp;
         if (!Cfg->MetadataOnly && replRateWindow >= TDuration::Seconds(5)) {
-            const ui64 onlineRtReadBytes = Max<i64>(PDisk->Mon.ReadOnlineRt.Bytes->Val(), i64{0});
-            const ui64 foregroundWriteBytes =
-                static_cast<ui64>(Max<i64>(PDisk->Mon.WriteLog.Bytes->Val(), i64{0}))
-                + static_cast<ui64>(Max<i64>(PDisk->Mon.WriteHugeUser.Bytes->Val(), i64{0}));
+            const ui64 foregroundEstimatedCostNs = *PDisk->Mon.ForegroundEstimatedCostNs;
+            const ui64 deviceBusyMs = PDisk->Mon.IdleLight.GetGreenMs();
             const ui64 deviceTakeoffs = *PDisk->Mon.DeviceTakeoffs;
             const ui64 deviceLandings = *PDisk->Mon.DeviceLandings;
             const auto userLatency = SnapshotReplUserLatency();
-            if (userLatency && onlineRtReadBytes >= LastOnlineRtReadBytes
-                    && foregroundWriteBytes >= LastForegroundWriteBytes) {
+            if (userLatency && foregroundEstimatedCostNs >= LastForegroundEstimatedCostNs
+                    && deviceBusyMs >= LastDeviceBusyMs) {
                 // An empty latency sample normally means an idle foreground path and permits a
                 // cautious increase. Do not interpret it as idle when the device completed no
                 // outstanding I/O during the whole observation window.
                 const bool deviceStalled = deviceTakeoffs != deviceLandings
                     && deviceLandings == LastReplRateDeviceLandings;
+                const ui64 deviceOverestimationRatio = PDisk->Mon.DeviceOverestimationRatio->Val();
+                const ui64 driveModelCorrectionPermille = deviceOverestimationRatio
+                    ? deviceOverestimationRatio
+                    : 1000;
                 Send(NodeWardenServiceId, new TEvBlobStorage::TEvReplRateSample(PCtx->PDiskId,
-                    replRateWindow.MicroSeconds(), onlineRtReadBytes - LastOnlineRtReadBytes,
-                    foregroundWriteBytes - LastForegroundWriteBytes, userLatency->LatencyMs,
-                    userLatency->Samples, deviceStalled));
+                    replRateWindow.MicroSeconds(),
+                    foregroundEstimatedCostNs - LastForegroundEstimatedCostNs,
+                    (deviceBusyMs - LastDeviceBusyMs) * 1000, driveModelCorrectionPermille,
+                    userLatency->LatencyMs, userLatency->Samples, deviceStalled));
             }
-            LastOnlineRtReadBytes = onlineRtReadBytes;
-            LastForegroundWriteBytes = foregroundWriteBytes;
+            LastForegroundEstimatedCostNs = foregroundEstimatedCostNs;
+            LastDeviceBusyMs = deviceBusyMs;
             LastReplRateDeviceLandings = deviceLandings;
             LastReplRateSampleTimestamp = now;
         }
 
         TCpuTimer timer;
         PDisk->Mon.UpdatePercentileTrackers();
-        PDisk->Mon.UpdateLights();
         const bool halt = PDisk->Mon.UpdateDeviceHaltCounters();
         PDisk->Mon.UpdateStats();
         ui64 updatePercentileTrackersCycles = timer.Elapsed();

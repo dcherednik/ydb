@@ -187,6 +187,7 @@ TPDiskMon::TPDiskMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& count
 
     // scheduler subgroup
     COUNTER_INIT_IF_EXTENDED(SchedulerGroup, ForsetiCbsNotFound, false);
+    COUNTER_INIT(SchedulerGroup, ForegroundEstimatedCostNs, true);
 
     TVector<float> percentiles;
     percentiles.push_back(0.50f);

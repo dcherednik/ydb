@@ -33,6 +33,7 @@ private:
     void Classify(TRequestBase* request) {
         request->EstimateCost(*Model);
         request->TotalCost = request->Cost;
+        request->IsForeground = IsForegroundRequest(request->GetType(), request->PriorityClass);
         switch (request->GetType()) {
             case ERequestType::RequestLogRead:
                 request->GateId = GateLog;
@@ -125,6 +126,9 @@ private:
     TRequest* NewRequest(TRequest* request, double* burstMs = nullptr) {
         // Note that call to Classify() is thread-safe (thanks to the fact that queues are not created dynamically)
         Classify(request);
+        if (request->IsForeground) {
+            *Mon->ForegroundEstimatedCostNs += request->TotalCost;
+        }
         CountRequest(*request);
         LWTRACK(PDiskNewRequest, request->Orbit, PCtx->PDiskId, request->ReqId.Id, HPSecondsFloat(request->CreationTime),
                 double(request->Cost) / 1000000.0, request->IsSensitive, request->IsFast,

@@ -21,19 +21,21 @@ namespace NKikimr {
             TEvBlobStorage::EvReplRateSample> {
         ui32 PDiskId;
         ui64 WindowMicroseconds;
-        ui64 OnlineRtReadBytes;
-        ui64 ForegroundWriteBytes;
+        ui64 ForegroundCostNanoseconds;
+        ui64 DeviceBusyMicroseconds;
+        ui64 DriveModelCorrectionPermille;
         ui64 UserLatencyMs;
         ui64 UserLatencySamples;
         bool DeviceStalled;
 
-        TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 onlineRtReadBytes,
-                ui64 foregroundWriteBytes, ui64 userLatencyMs, ui64 userLatencySamples,
-                bool deviceStalled)
+        TEvReplRateSample(ui32 pdiskId, ui64 windowMicroseconds, ui64 foregroundCostNanoseconds,
+                ui64 deviceBusyMicroseconds, ui64 driveModelCorrectionPermille, ui64 userLatencyMs,
+                ui64 userLatencySamples, bool deviceStalled)
             : PDiskId(pdiskId)
             , WindowMicroseconds(windowMicroseconds)
-            , OnlineRtReadBytes(onlineRtReadBytes)
-            , ForegroundWriteBytes(foregroundWriteBytes)
+            , ForegroundCostNanoseconds(foregroundCostNanoseconds)
+            , DeviceBusyMicroseconds(deviceBusyMicroseconds)
+            , DriveModelCorrectionPermille(driveModelCorrectionPermille)
             , UserLatencyMs(userLatencyMs)
             , UserLatencySamples(userLatencySamples)
             , DeviceStalled(deviceStalled)

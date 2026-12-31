@@ -429,6 +429,7 @@ struct TPDiskMon {
     // scheduler subgroup
     TIntrusivePtr<::NMonitoring::TDynamicCounters> SchedulerGroup;
     ::NMonitoring::TDynamicCounters::TCounterPtr ForsetiCbsNotFound;
+    ::NMonitoring::TDynamicCounters::TCounterPtr ForegroundEstimatedCostNs;
 
     // bandwidth subgroup
     TIntrusivePtr<::NMonitoring::TDynamicCounters> BandwidthGroup;

@@ -27,6 +27,19 @@ enum class EOwnerGroupType {
     Dynamic
 };
 
+inline bool IsForegroundRequest(ERequestType type, ui8 priorityClass) {
+    switch (type) {
+        case ERequestType::RequestLogWrite:
+            return true;
+        case ERequestType::RequestChunkRead:
+            return priorityClass == NPriRead::HullOnlineRt;
+        case ERequestType::RequestChunkWrite:
+            return priorityClass == NPriWrite::HullHugeUserData;
+        default:
+            return false;
+    }
+}
+
 //
 // TRequestBase
 //
@@ -45,6 +58,7 @@ public:
     ui8 GateId = 0;
     bool IsSensitive = false; // QoS: sensitive or best-effort
     bool IsFast = false; // QoS: best-effort with improved latency
+    bool IsForeground = false; // User traffic protected from replication reads
 
     // Scheduling
     NHPTimer::STime Deadline = 0; // Deadline from request input to rt-scheduler

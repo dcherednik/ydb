@@ -43,19 +43,6 @@ namespace {
         return controlOptions.GetDefaultValue();
     }
 
-    i64 ToPermille(double value) {
-        constexpr double minValue = static_cast<double>(std::numeric_limits<i64>::min());
-        constexpr double maxValue = static_cast<double>(std::numeric_limits<i64>::max());
-        const double scaled = value * 1'000.0;
-        if (scaled <= minValue) {
-            return std::numeric_limits<i64>::min();
-        }
-        if (scaled >= maxValue) {
-            return std::numeric_limits<i64>::max();
-        }
-        return static_cast<i64>(std::llround(scaled));
-    }
-
 } // anonymous namespace
 
 TNodeWarden::TNodeWarden(const TIntrusivePtr<TNodeWardenConfig> &cfg)
@@ -1362,36 +1349,43 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvReplRateSample::TPtr ev) {
     const bool hasReplicationDemand = throttledMicroseconds > pdisk.LastReplReadThrottledMicroseconds;
     pdisk.LastReplReadThrottledMicroseconds = throttledMicroseconds;
 
-    const auto result = pdisk.ReplRateController.IsLatencyControlEnabled()
-        ? pdisk.ReplRateController.UpdateLatency(sample->WindowMicroseconds, sample->UserLatencyMs,
-            sample->UserLatencySamples, sample->DeviceStalled, hasReplicationDemand)
-        : pdisk.ReplRateController.Update(sample->WindowMicroseconds,
-            sample->OnlineRtReadBytes, sample->ForegroundWriteBytes, hasReplicationDemand);
+    const ui64 previousRate = pdisk.ReplRateController.GetCurrentRate();
+    const auto result = pdisk.ReplRateController.Update(sample->WindowMicroseconds,
+        sample->ForegroundCostNanoseconds, sample->DeviceBusyMicroseconds,
+        sample->DriveModelCorrectionPermille, sample->UserLatencyMs,
+        sample->UserLatencySamples, sample->DeviceStalled, hasReplicationDemand);
     pdisk.ReplPDiskReadQuoter->SetBytesPerSecondOverride(result.CurrentRate);
     if (pdisk.ReplPDiskReadRateBytesPerSecond) {
         pdisk.ReplPDiskReadRateBytesPerSecond->Set(result.CurrentRate);
     }
 
-    if (pdisk.ReplRateController.IsLatencyControlEnabled()) {
-        pdisk.ReplPDiskReadUserLatencyMs->Set(result.UserLatencyMs);
-        pdisk.ReplPDiskReadUserLatencySamples->Set(sample->UserLatencySamples);
-        pdisk.ReplPDiskReadUserLatencyGradientPermille->Set(ToPermille(result.UserLatencyGradient));
-        pdisk.ReplPDiskReadBackSteps->Set(result.BackSteps);
-        pdisk.ReplPDiskReadIncreaseEligibleWindows->Set(result.IncreaseEligibleWindows);
-        pdisk.ReplPDiskReadHasDemand->Set(hasReplicationDemand);
+    pdisk.ReplPDiskReadDesiredRateBytesPerSecond->Set(result.DesiredRate);
+    pdisk.ReplPDiskReadForegroundLoadPermille->Set(result.ForegroundLoadPermille);
+    pdisk.ReplPDiskReadCorrectedForegroundLoadPermille->Set(result.CorrectedForegroundLoadPermille);
+    pdisk.ReplPDiskReadDeviceBusyPermille->Set(result.DeviceBusyPermille);
+    pdisk.ReplPDiskReadDriveModelCorrectionPermille->Set(result.DriveModelCorrectionPermille);
+    pdisk.ReplPDiskReadUserLatencyMs->Set(result.UserLatencyMs);
+    pdisk.ReplPDiskReadUserLatencySamples->Set(sample->UserLatencySamples);
+    pdisk.ReplPDiskReadIncreaseEligibleWindows->Set(result.IncreaseEligibleWindows);
+    pdisk.ReplPDiskReadHasDemand->Set(hasReplicationDemand);
 
-        const bool latencyLimitHit = sample->UserLatencySamples
-            && sample->UserLatencyMs >= *pdisk.ReplRateController.GetMaxUserLatencyMs();
-        if (sample->DeviceStalled) {
-            pdisk.ReplPDiskReadDeviceStallWindows->Inc();
-        } else if (latencyLimitHit) {
-            pdisk.ReplPDiskReadLatencyLimitHits->Inc();
-        }
-        if (result.UserLatencyGradient > TReplicationRateController::LatencyGradientDeadband) {
-            pdisk.ReplPDiskReadGradientHits->Inc();
-        }
-        if (result.RateChanged && !latencyLimitHit) {
+    const bool latencyLimitHit = pdisk.ReplRateController.GetMaxUserLatencyMs()
+        && sample->UserLatencySamples
+        && sample->UserLatencyMs >= *pdisk.ReplRateController.GetMaxUserLatencyMs();
+    if (sample->DeviceStalled) {
+        pdisk.ReplPDiskReadDeviceStallWindows->Inc();
+    }
+    if (latencyLimitHit) {
+        pdisk.ReplPDiskReadLatencyLimitHits->Inc();
+    }
+    if (result.IncreaseBlockedByDeviceBusy) {
+        pdisk.ReplPDiskReadBusyIncreaseBlocks->Inc();
+    }
+    if (result.RateChanged) {
+        if (result.CurrentRate > previousRate) {
             pdisk.ReplPDiskReadRateIncreases->Inc();
+        } else {
+            pdisk.ReplPDiskReadRateDecreases->Inc();
         }
     }
 }
